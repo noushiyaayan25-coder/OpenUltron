@@ -339,13 +339,34 @@ def check_provider(*, force_refresh: bool = False) -> dict[str, Any]:
 
 def status(*, refresh: bool = False) -> dict[str, Any]:
     """Return Pilot Mode state + verified provider diagnostics (never exposes secrets)."""
+    is_on = active()
     provider = (
         check_provider(force_refresh=refresh)
         if (refresh or STATE["provider"] is None)
         else STATE["provider"]
     )
+    if (
+        refresh
+        and isinstance(provider, dict)
+        and provider.get("connected")
+        and not _RUN.locked()
+        and STATE["last_error_kind"]
+        in {
+            diag.ERR_UNREACHABLE,
+            diag.ERR_AUTH_REQUIRED,
+            diag.ERR_AUTH_FAILED,
+            diag.ERR_MODEL_UNAVAILABLE,
+            diag.ERR_RATE_LIMITED,
+            diag.ERR_TIMEOUT,
+            diag.ERR_OVERLOADED,
+        }
+    ):
+        _clear_error()
+        if STATE["phase"] == "failed":
+            STATE["phase"] = "ready" if is_on else "idle"
+            STATE["status"] = "ready" if is_on else ""
     return {
-        "on": active(),
+        "on": is_on,
         "running": _RUN.locked(),
         "phase": STATE["phase"],
         "status": STATE["status"],

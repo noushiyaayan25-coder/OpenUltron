@@ -611,6 +611,32 @@ def test_http_pilot_status_and_stop_routes(monkeypatch):
     assert stop_r.json()["on"] is False
 
 
+def test_pilot_status_refresh_clears_stale_provider_error(monkeypatch):
+    pm.STATE.update(
+        on=True,
+        at=time.time(),
+        phase="failed",
+        status="failed",
+        last_error="OmniRoute is not reachable.",
+        last_error_kind=diag.ERR_UNREACHABLE,
+        last_error_hint="Start OmniRoute.",
+    )
+    monkeypatch.setattr(
+        httpx,
+        "get",
+        lambda url, **_kw: httpx.Response(
+            200,
+            json={"data": [{"id": pm.MODEL}]},
+            request=httpx.Request("GET", url),
+        ),
+    )
+    body = pm.status(refresh=True)
+    assert body["provider"]["connected"] is True
+    assert body["last_error"] == ""
+    assert body["last_error_kind"] == ""
+    assert body["phase"] == "ready"
+
+
 # -- 4. Practical long-running stability test ----------------------------------
 
 

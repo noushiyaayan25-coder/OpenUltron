@@ -20,6 +20,15 @@ import { answer, cloudNames, forgetPcKeys, gemmaState, pcKeys, routes as phoneRo
 import { hydrateVault } from '../lib/vault';
 import { parseCommand, runCommand } from '../lib/commands';
 import { fly, pilotState } from '../lib/pilot';
+import {
+  INITIAL_PILOT_META,
+  applyPilotEvents,
+  applyPilotStatus,
+  formatProviderLabel,
+  resolvePilotDiag,
+  type PilotHudMeta,
+  type PilotProviderStatus,
+} from '../lib/pilotHud';
 import { facts, memoryCommand, memoryNote } from '../lib/skills';
 import { PhoneVision } from '../components/PhoneVision';
 import { IN_APP, VisionMode, visionFrame } from '../components/VisionMode';
@@ -298,11 +307,12 @@ export function UltronPage() {
   const [vision, setVision] = useState(false);
   // Pilot mode: Ultron drives the PC; the server owns it, so this only mirrors and switches it.
   const [pilot, setPilot] = useState('');
-  const [pilotMeta, setPilotMeta] = useState<{
-    phase: string; running: boolean; step: number; model: string; fallback: boolean;
-    error: string; errorKind: string; errorHint: string; providerConnected: boolean | null;
-  }>({ phase: 'idle', running: false, step: 0, model: '', fallback: false, error: '', errorKind: '', errorHint: '', providerConnected: null });
+  const [pilotMeta, setPilotMeta] = useState<PilotHudMeta>(INITIAL_PILOT_META);
+  const [providerDiag, setProviderDiag] = useState<PilotProviderStatus | null>(null);
+  const providerDiagRef = useRef<PilotProviderStatus | null>(null);
+  providerDiagRef.current = providerDiag;
   const [checkingProvider, setCheckingProvider] = useState(false);
+  const [stoppingPilot, setStoppingPilot] = useState(false);
   // On a phone, Pilot works in other apps (lib/pilot.ts). It asks for support at every switch-on.
   const [flying, setFlying] = useState(false);
   const flyingRef = useRef(flying);
@@ -312,29 +322,44 @@ export function UltronPage() {
   const checkPilot = useCallback((refresh = true) => {
     setCheckingProvider(true);
     return fetch(`${hub()}/v1/ultron/pilot/status?refresh=${refresh}`, { headers: authHeaders() })
-      .then((r) => (r.ok ? r.json() : null))
+      .then((r) => {
+        if (!r.ok) {
+          if (refresh) {
+            setPilotMeta((m) => ({
+              ...m,
+              error: `Provider check failed (HTTP ${r.status}).`,
+              errorKind: 'unreachable',
+              errorHint: 'Check that the Ultron server is running and reachable.',
+            }));
+          }
+          return null;
+        }
+        return r.json();
+      })
       .then((d) => {
         if (!d) return;
         setPilot(d.on ? d.status || 'ready' : '');
-        setPilotMeta({
-          phase: d.phase || 'idle',
-          running: !!d.running,
-          step: d.step || 0,
-          model: d.active_model || d.provider?.configured_model || '',
-          fallback: !!d.fallback_used,
-          error: d.last_error || (!d.provider?.connected && d.provider?.message ? d.provider.message : ''),
-          errorKind: d.last_error_kind || (!d.provider?.connected ? d.provider?.state || '' : ''),
-          errorHint: d.last_error_hint || (!d.provider?.connected ? d.provider?.hint || '' : ''),
-          providerConnected: typeof d.provider?.connected === 'boolean' ? d.provider.connected : null,
-        });
+        if (d.provider) setProviderDiag(d.provider);
+        setPilotMeta((m) => applyPilotStatus(m, d));
       })
-      .catch(() => undefined)
+      .catch(() => {
+        if (refresh) {
+          setPilotMeta((m) => ({
+            ...m,
+            error: 'Could not reach the Ultron server to check provider status.',
+            errorKind: 'unreachable',
+            errorHint: 'Start or restart the Ultron server and try Check again.',
+          }));
+        }
+      })
       .finally(() => setCheckingProvider(false));
   }, []);
   useEffect(() => {
     if (!onPhone()) void checkPilot(false);
   }, [checkPilot]);
-  const stopPilot = () =>
+  const stopPilot = () => {
+    if (stoppingPilot) return;
+    setStoppingPilot(true);
     fetch(`${hub()}/v1/ultron/pilot/stop`, { method: 'POST', headers: authHeaders() })
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
@@ -342,14 +367,20 @@ export function UltronPage() {
         setPilot(d.on ? d.status || 'stopped' : '');
         setPilotMeta((m) => ({ ...m, phase: d.phase || 'cancelled', running: false }));
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => setStoppingPilot(false));
+  };
   const togglePilot = () =>
     fetch(`${hub()}/v1/ultron/pilot?on=${!pilot}`, { method: 'POST', headers: authHeaders() })
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (!d) return;
         setPilot(d.on ? 'ready' : '');
-        setPilotMeta((m) => ({ ...m, phase: d.phase || (d.on ? 'ready' : 'idle') }));
+        setPilotMeta((m) => ({
+          ...m,
+          phase: d.phase || (d.on ? 'ready' : 'idle'),
+          running: d.on ? m.running : false,
+        }));
         if (d.on) void checkPilot(true);
         void announce(d.say);
       })
@@ -544,12 +575,7 @@ export function UltronPage() {
     activity?: string;
     actions?: { ts: number; tool: string; args: string; result: string }[];
     health?: { score: number; at: number; items: { name: string; score: number; detail: string }[] } | null;
-    provider?: {
-      provider: string; state: string; connected: boolean; reachable: boolean;
-      configured_model: string; model_available: boolean | null;
-      auth_required: boolean | null; auth_ok: boolean | null;
-      message: string; hint: string; latency_ms?: number;
-    } | null;
+    provider?: PilotProviderStatus | null;
     pilot?: {
       on: boolean; running: boolean; phase: string; status: string; step: number;
       active_model: string; fallback_used: boolean;
@@ -565,6 +591,11 @@ export function UltronPage() {
         .then((d: Stats | null) => {
           if (!d) return;
           setStats(d);
+          if (d.provider) setProviderDiag(d.provider);
+          if (d.pilot) {
+            setPilot(d.pilot.on ? d.pilot.status || 'ready' : '');
+            setPilotMeta((m) => applyPilotStatus(m, { ...d.pilot, provider: d.provider }));
+          }
           setCpuHist((h) => [...h, d.cpu].slice(-40));
         })
         .catch(() => undefined);
@@ -1284,17 +1315,7 @@ export function UltronPage() {
           if (!onPhone() && (d?.look === 'humanoid' || d?.look === 'orb')) setLookState(d.look);
           setPilot(d?.pilot_on ? d.pilot_status || 'ready' : '');
           if (d && ('pilot_phase' in d || 'pilot_error' in d)) {
-            setPilotMeta({
-              phase: d.pilot_phase || (d.pilot_on ? 'ready' : 'idle'),
-              running: !!d.pilot_running,
-              step: d.pilot_step || 0,
-              model: d.pilot_model || '',
-              fallback: !!d.pilot_fallback,
-              error: d.pilot_error || '',
-              errorKind: d.pilot_error_kind || '',
-              errorHint: d.pilot_error_hint || '',
-              providerConnected: typeof d.pilot_provider_connected === 'boolean' ? d.pilot_provider_connected : null,
-            });
+            setPilotMeta((m) => applyPilotEvents(m, d, providerDiagRef.current));
           }
           // "learn my voice" said to the desktop app: open the voice setup here
           const at = d?.voice_setup_at ?? 0;
@@ -1711,6 +1732,9 @@ export function UltronPage() {
     speaking: 'Speaking',
   }[phase];
 
+  const providerInfo = providerDiag ?? stats?.provider ?? null;
+  const pilotDiag = resolvePilotDiag(pilotMeta, providerInfo);
+
   return (
     <div
       className={`jv ${onPhone() ? 'jv-phone' : ''} jv-${phase} jv-look-${shown} ${vision && !onPhone() && visionFloat === 'none' ? 'jv-vision-full' : ''} ${vision && visionFloat === 'app' ? 'jv-vision-mini' : ''}`}
@@ -1935,20 +1959,21 @@ export function UltronPage() {
               <button
                 className="jv-vis-pill jv-pilot-stop"
                 onClick={stopPilot}
+                disabled={stoppingPilot}
                 title="Stop the current Pilot task safely"
               >
-                Stop{pilotMeta.step ? ` · #${pilotMeta.step}` : ''}
+                {stoppingPilot ? 'Stopping…' : `Stop${pilotMeta.step ? ` · #${pilotMeta.step}` : ''}`}
               </button>
             )}
           </div>
-          {!onPhone() && (pilot || pilotMeta.error) && (
-            <div className={`jv-pilot-diag ${pilotMeta.error ? 'jv-pilot-err' : ''}`} aria-live="polite">
+          {!onPhone() && (pilot || pilotDiag.error) && (
+            <div className={`jv-pilot-diag ${pilotDiag.error ? 'jv-pilot-err' : ''}`} aria-live="polite">
               <span>
-                {pilotMeta.error
-                  ? pilotMeta.error
-                  : `Pilot ${pilotMeta.phase}${pilotMeta.step ? ` · step ${pilotMeta.step}` : ''}${pilotMeta.model ? ` · ${pilotMeta.model.split('/').pop()}` : ''}${pilotMeta.fallback ? ' (fallback)' : ''}`}
+                {pilotDiag.error
+                  ? pilotDiag.error
+                  : `Pilot ${pilotMeta.phase}${pilotMeta.step ? ` · step ${pilotMeta.step}` : ''}${pilotDiag.model ? ` · ${pilotDiag.model.split('/').pop()}` : ''}${pilotMeta.fallback ? ' (fallback)' : ''}`}
               </span>
-              {pilotMeta.errorHint && <small>{pilotMeta.errorHint}</small>}
+              {pilotDiag.hint && <small>{pilotDiag.hint}</small>}
               <button type="button" className="jv-pilot-check" onClick={() => void checkPilot(true)} disabled={checkingProvider}>
                 {checkingProvider ? 'Checking…' : 'Check'}
               </button>
@@ -1992,26 +2017,16 @@ export function UltronPage() {
           )}
           <dl>
             <dt>Provider</dt>
-            <dd title={stats?.provider?.message || 'Click Check to verify provider connectivity'}>
-              {stats?.provider
-                ? stats.provider.connected
-                  ? `${stats.provider.provider} · connected`
-                  : `${stats.provider.provider} · ${stats.provider.state.replace(/_/g, ' ')}`
-                : pilotMeta.providerConnected === true
-                  ? 'connected'
-                  : pilotMeta.providerConnected === false
-                    ? (pilotMeta.errorKind || 'unavailable').replace(/_/g, ' ')
-                    : 'unverified'}
+            <dd title={providerInfo?.message || 'Click Check to verify provider connectivity'}>
+              {formatProviderLabel(providerInfo, pilotMeta)}
             </dd>
             <dt>Model</dt>
-            <dd title={stats?.model || pilotMeta.model || stats?.provider?.configured_model}>
+            <dd title={stats?.model || pilotDiag.model}>
               {stats?.model
                 ? stats.model.split('/').pop()
-                : pilotMeta.model
-                  ? pilotMeta.model.split('/').pop()
-                  : stats?.provider?.configured_model
-                    ? stats.provider.configured_model.split('/').pop()
-                    : settings.model || 'unverified'}
+                : pilotDiag.model
+                  ? pilotDiag.model.split('/').pop()
+                  : settings.model || 'unverified'}
             </dd>
             {stats?.gpu && <><dt>Graphics</dt><dd>{stats.gpu.name}</dd></>}
             <dt>Speed</dt>
