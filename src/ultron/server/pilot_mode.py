@@ -1,12 +1,13 @@
-"""Pilot mode: talk, and Ultron drives the PC, one action per line as it is written.
+"""Pilot mode: talk, and Ultron drives the PC, one validated action per line.
 
-The model sees the active window's controls (numbered, from UI Automation) and
-answers in a tiny command language, one command per line. Each line runs the
-moment it is complete, so the first click happens while the model is still
-writing the next one. Every action goes through the brain's own _run_tool, so
-the owner lock, the action log and "say yes first" for risky clicks still hold.
+The model sees the active window's controls (named, from UI Automation) and
+answers in a tiny command language, one command per line. Each line is parsed,
+validated (schema, safety bounds, duplicate-action guard), and executed as soon
+as it is complete. Every action goes through the brain's own _run_tool, so the
+owner lock, the action log, and "say yes first" for risky clicks still hold.
 
-Stop any time: press Esc twice, or move the mouse yourself.
+Stop any time: press Esc twice, move the mouse yourself, toggle Pilot off, or
+call stop_run().
 Idea credit: Freefall (MIT, github.com/walidboulanouar/freefall).
 """
 
@@ -20,11 +21,15 @@ import queue
 import re
 import threading
 import time
+import uuid
 from typing import Any
+
+from ultron.server import omniroute_diag as diag
 
 logger = logging.getLogger(__name__)
 
-# step: actions done this run; since/took: when it started and how long it took
+# step: actions done this run; since/took: when it started and how long it took.
+# All original keys (on, at, status, step, since, took) are preserved for compatibility.
 STATE: dict[str, Any] = {
     "on": False,
     "at": 0.0,
@@ -32,6 +37,22 @@ STATE: dict[str, Any] = {
     "step": 0,
     "since": 0.0,
     "took": 0.0,
+    # Extended lifecycle & diagnostic fields
+    "phase": "idle",  # idle|ready|checking|planning|executing|retrying|waiting_confirm|completed|failed|cancelled
+    "run_id": "",
+    "request": "",
+    "round": 0,
+    "plan": [],
+    "completed_steps": [],
+    "failed_steps": [],
+    "last_error": "",
+    "last_error_kind": "",
+    "last_error_hint": "",
+    "active_model": "",
+    "fallback_used": False,
+    "retries": 0,
+    "stop_requested": False,
+    "provider": None,
 }
 ROUNDS = 8  # screens looked at per request
 MOVED_PX = 40  # the user moving the mouse this far stops the run
@@ -40,9 +61,15 @@ MOVED_PX = 40  # the user moving the mouse this far stops the run
 MODEL = os.environ.get("ULTRON_PILOT_MODEL", "nvidia/qwen/qwen4-35b-a3b")
 FIRST_S = 10  # no text from Pilot's model by then: use the brain's
 SLOW_S = 300  # and don't try the silent one again for this long
-_SLOW = {"until": 0.0}
+RETRY_DELAYS: tuple[float, ...] = (0.5, 1.0)  # bounded backoff for transient failures
+MAX_SCREEN_CHARS = 12000  # keep prompt context bounded so models stay responsive
+MAX_HISTORY_PER_CONV = 6  # short task continuity without bloating context
+_SLOW = {"until": 0.0, "model": "", "reason": ""}
 IDLE_S = 300  # Pilot switches itself off after 5 quiet minutes: stray audio can't drive
 _RUN = threading.Lock()  # one run at a time: two would fight over the mouse
+_ACTIVE_STOP: dict[str, Any] = {"stop": None}
+_STOP_LOCK = threading.Lock()
+_RECENT_TASKS: dict[str, list[dict[str, str]]] = {}
 
 PROMPT = """You are Ultron in Pilot mode: you operate the user's Windows PC for them.
 Each turn you get the user's request, the active window and its controls
@@ -63,8 +90,9 @@ Rules: type numbers and text rather than clicking keys one by one. Only act on w
 in the list or clearly on screen. Write every step you can
 do on this screen at once. After one that opens a new window or page, stop: you then
 get the new screen.
-Never repeat a step that already worked. done is only accepted once you have seen the
-result on the screen: after acting, just stop, and you get the new screen to check.
+Never repeat a step that already worked. If a step failed, try a different target or explain why.
+done is only accepted once you have seen the result on the screen: after acting, just stop,
+and you get the new screen to check.
 
 Example. Request: add 2 and 3. Screen: Calculator, text "Display is 7".
 Your reply:
@@ -75,6 +103,8 @@ done "2 plus 3 is 5."
 Never close, delete or change anything the request didn't ask for.
 Never type passwords, PINs or card numbers. If you can't do it, say why, then done."""
 
+_LIST_PREFIX = re.compile(r"^(?:[-*•]\s+|\d+[.)]\s+)")
+_CODE_FENCE = re.compile(r"^```[a-zA-Z0-9_-]*$")
 _CMD = re.compile(
     r"^(?P<cmd>open|click|point|type|press|scroll|wait|say|done)\b\s*(?P<rest>.*)$",
     re.I | re.S,
@@ -83,13 +113,31 @@ _OPEN_TYPE = re.compile(r'^\s*type\b[^"]*"(?:[^"\\]|\\.)*$', re.I | re.S)
 _QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"')
 _NUM = re.compile(r"#(\d+)")
 _SITE = re.compile(r"^(https?://|www\.)|^[\w-]+(\.[\w-]+)+(/\S*)?$")
+_KEY_COMBO = re.compile(r"^[a-z0-9_+.-]{1,40}$", re.I)
 _CHANGES = {"open"}  # a new window: its controls must be read before going on
+_REPEATABLE = {"press", "scroll", "wait", "say"}
 _WINDOW = re.compile(r'"window":\s*"((?:[^"\\]|\\.)*)"')
+_FAIL_RESULT = re.compile(
+    r"^(?:I couldn't|I can't|That isn't|Nothing to|Tool failed:|Windows wouldn't|"
+    r"Unknown tool|Owner lock is on|The user switched the tool|Stopped:|Skipped:)",
+    re.I,
+)
+_NO_CHANGE = "nothing on the page changed"
+
+
+def _strip_line_wrapper(line: str) -> str:
+    """Strip harmless markdown bullets/code fences around a command line."""
+    clean = line.strip()
+    if not clean or _CODE_FENCE.match(clean):
+        return ""
+    clean = _LIST_PREFIX.sub("", clean)
+    return clean.strip("`").strip()
 
 
 def parse(line: str) -> tuple[str, dict[str, Any]] | None:
     """One command line -> (verb, args), or None for anything else (ignored)."""
-    m = _CMD.match(line.strip().strip("`").strip())
+    clean = _strip_line_wrapper(line)
+    m = _CMD.match(clean)
     if not m:
         return None
     cmd, rest = m["cmd"].lower(), m["rest"].strip()
@@ -107,7 +155,8 @@ def parse(line: str) -> tuple[str, dict[str, Any]] | None:
             "right": "right" in rest.lower(),
         }
     if cmd in ("open", "point", "say", "done"):
-        return (cmd, {"text": text or rest}) if (text or rest) else None
+        val = (text or rest).strip()
+        return (cmd, {"text": val}) if val else None
     if cmd == "type":
         return (cmd, {"text": text, "id": n}) if text else None
     if cmd == "press":
@@ -117,22 +166,71 @@ def parse(line: str) -> tuple[str, dict[str, Any]] | None:
         return cmd, {"keys": "pageup" if "up" in rest.lower() else "pagedown"}
     if cmd == "wait":
         ms = re.search(r"\d+", rest)
-        return cmd, {"ms": min(int(ms[0]) if ms else 500, 3000)}
+        return cmd, {"ms": max(0, min(int(ms[0]) if ms else 500, 3000))}
     return None
 
 
-# -- stop switches (Windows) ---------------------------------------------------------
+def action_key(cmd: str, args: dict[str, Any], app: str = "") -> str:
+    """Canonical key for duplicate-action detection."""
+    return f"{cmd}:{app.lower()}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
+
+
+def validate_command(
+    cmd: str,
+    args: dict[str, Any],
+    app: str,
+    seen_in_round: set[str],
+    failed_keys: set[str],
+) -> tuple[bool, str]:
+    """Validate a parsed command before executing it.
+
+    Returns ``(ok, reason)`` where *reason* explains why a command was skipped.
+    """
+    if cmd == "press":
+        keys = str(args.get("keys", ""))
+        if not keys or not _KEY_COMBO.match(keys):
+            return False, f"invalid key combo '{keys}'"
+    elif cmd == "wait":
+        ms = args.get("ms")
+        if not isinstance(ms, int) or ms < 0 or ms > 3000:
+            return False, "wait duration out of bounds (0-3000 ms)"
+    elif cmd == "click":
+        if args.get("id") is None and not str(args.get("name", "")).strip():
+            return False, "click has no target"
+    elif cmd == "type":
+        if not str(args.get("text", "")):
+            return False, "type has empty text"
+    elif cmd in ("open", "point", "say", "done"):
+        if not str(args.get("text", "")).strip():
+            return False, f"{cmd} has empty text"
+
+    if cmd not in _REPEATABLE:
+        sig = action_key(cmd, args, app)
+        if sig in seen_in_round:
+            return False, f"duplicate {cmd} skipped to prevent repeated action"
+        if sig in failed_keys:
+            return False, f"previously failed {cmd} skipped; try a different step"
+    return True, ""
+
+
+# -- stop switches (Windows + programmatic cancel on all platforms) -------------
 
 
 class _Stop:
-    """Esc twice within a second, or the user moving the mouse, stops a run."""
+    """Esc twice within a second, mouse move, or programmatic cancel stops a run."""
 
     def __init__(self) -> None:
         self.why = ""
         self.quiet_until = 0.0  # our own Esc presses don't count
         self.cursor: tuple[int, int] | None = None
         self._done = threading.Event()
-        threading.Thread(target=self._watch, daemon=True, name="pilot-esc").start()
+        if hasattr(ctypes, "windll"):
+            threading.Thread(target=self._watch, daemon=True, name="pilot-esc").start()
+
+    def cancel(self, reason: str = "Pilot run cancelled.") -> None:
+        if not self.why:
+            self.why = reason
+        self._done.set()
 
     def _watch(self) -> None:
         user32 = ctypes.windll.user32
@@ -146,14 +244,16 @@ class _Stop:
                 presses = [t for t in presses if time.time() - t < 1.0] + [time.time()]
                 if len(presses) >= 2:
                     self.why = "You pressed Esc twice, so I stopped."
+                    return
             was_down = down
             time.sleep(0.025)
 
     def mark(self) -> None:  # where our last action left the pointer
-        self.cursor = _cursor_pos()
+        if hasattr(ctypes, "windll"):
+            self.cursor = _cursor_pos()
 
     def moved(self) -> bool:
-        if self.cursor and not self.why:
+        if self.cursor and not self.why and hasattr(ctypes, "windll"):
             x, y = _cursor_pos()
             if abs(x - self.cursor[0]) + abs(y - self.cursor[1]) > MOVED_PX:
                 self.why = "You moved the mouse, so I stopped."
@@ -169,11 +269,116 @@ def _cursor_pos() -> tuple[int, int]:
     return pt[0], pt[1]
 
 
-# -- the run ---------------------------------------------------------------------
+def stop_run(reason: str = "Cancelled by user.") -> bool:
+    """Safely request cancellation of the currently active Pilot run, if any."""
+    with _STOP_LOCK:
+        stop = _ACTIVE_STOP.get("stop")
+    if stop is None:
+        return False
+    STATE["stop_requested"] = True
+    if hasattr(stop, "cancel"):
+        stop.cancel(reason)
+    else:
+        stop.why = reason
+    _status("cancelling", phase="cancelled")
+    return True
+
+
+def _sleep_interruptible(seconds: float, stop: Any) -> bool:
+    """Sleep up to *seconds*, returning False immediately if *stop.why* is set."""
+    end = time.monotonic() + max(0.0, seconds)
+    while True:
+        if getattr(stop, "why", ""):
+            return False
+        left = end - time.monotonic()
+        if left <= 0:
+            return True
+        time.sleep(min(0.05, left))
+
+
+# -- state & diagnostics ---------------------------------------------------------
+
+
+def _configured_local_model() -> str:
+    """Return configured local fallback model only when explicitly set."""
+    return os.environ.get("OMNIROUTE_LOCAL_FALLBACK", "").strip()
+
+
+def _is_omniroute_active() -> bool:
+    from ultron.server import ultron_brain as b
+
+    provider = os.environ.get("ULTRON_PROVIDER", "").strip().lower()
+    return provider not in b.PROVIDERS
+
+
+def check_provider(*, force_refresh: bool = False) -> dict[str, Any]:
+    """Verify connectivity, auth, and model availability for Pilot Mode's AI provider."""
+    from ultron.server import ultron_brain as b
+
+    url, headers, brain_model = b._endpoint(b.BRAIN_MODEL)
+    on_omni = _is_omniroute_active()
+    provider_name = (
+        "omniroute"
+        if on_omni
+        else os.environ.get("ULTRON_PROVIDER", "").strip().lower()
+    )
+    configured_model = MODEL if on_omni else brain_model
+    info = diag.probe_provider(
+        chat_url=url,
+        headers=headers,
+        configured_model=configured_model,
+        brain_model=brain_model,
+        is_omniroute=on_omni,
+        provider_name=provider_name,
+        force_refresh=force_refresh,
+        local_fallback=_configured_local_model(),
+    )
+    STATE["provider"] = info
+    return info
+
+
+def status(*, refresh: bool = False) -> dict[str, Any]:
+    """Return Pilot Mode state + verified provider diagnostics (never exposes secrets)."""
+    provider = (
+        check_provider(force_refresh=refresh)
+        if (refresh or STATE["provider"] is None)
+        else STATE["provider"]
+    )
+    return {
+        "on": active(),
+        "running": _RUN.locked(),
+        "phase": STATE["phase"],
+        "status": STATE["status"],
+        "run_id": STATE["run_id"],
+        "request": STATE["request"],
+        "step": STATE["step"],
+        "round": STATE["round"],
+        "since": STATE["since"],
+        "took": STATE["took"],
+        "plan": list(STATE["plan"]),
+        "completed_steps": list(STATE["completed_steps"]),
+        "failed_steps": list(STATE["failed_steps"]),
+        "active_model": STATE["active_model"]
+        or (MODEL if _is_omniroute_active() else ""),
+        "fallback_used": STATE["fallback_used"],
+        "retries": STATE["retries"],
+        "stop_requested": STATE["stop_requested"],
+        "last_error": STATE["last_error"],
+        "last_error_kind": STATE["last_error_kind"],
+        "last_error_hint": STATE["last_error_hint"],
+        "provider": provider,
+    }
 
 
 def set_on(on: bool) -> str:
-    STATE.update(on=on, at=time.time(), status="ready" if on else "")
+    if not on and _RUN.locked():
+        stop_run("Pilot mode was turned off, so I stopped.")
+    STATE.update(
+        on=on,
+        at=time.time(),
+        status="ready" if on else "",
+        phase="ready" if on else "idle",
+    )
     if on:
         return (
             "Pilot mode on. Tell me what to do on your PC. Press Esc twice to stop me."
@@ -188,19 +393,34 @@ def active() -> bool:
     return STATE["on"]
 
 
-def _status(text: str) -> None:
-    STATE.update(status=text[:60], at=time.time())
+def _status(text: str, *, phase: str | None = None) -> None:
+    STATE["status"] = text[:60]
+    STATE["at"] = time.time()
+    if phase is not None:
+        STATE["phase"] = phase
 
 
-def _screen(conv: str, run_tool, opened: str = "") -> str:  # noqa: ANN001
-    """A window and its numbered controls, as the model sees them: the app just
+# -- screen & streaming ----------------------------------------------------------
+
+
+def _screen(conv: str, run_tool, opened: str = "", stop: Any = None) -> str:  # noqa: ANN001
+    """A window and its named controls, as the model sees them: the app just
     opened (it may take a moment to appear), else the one in front."""
     for _ in range(20 if opened else 0):
+        if stop is not None and getattr(stop, "why", ""):
+            return ""
         got = run_tool(conv, "desktop_elements", {"app": opened}, "")
         if _WINDOW.search(got):
-            return _plain(got)
-        time.sleep(0.15)
-    return _plain(run_tool(conv, "desktop_elements", {"app": ""}, ""))
+            return _bound_screen(_plain(got))
+        if not _sleep_interruptible(0.15, stop):
+            return ""
+    return _bound_screen(_plain(run_tool(conv, "desktop_elements", {"app": ""}, "")))
+
+
+def _bound_screen(screen: str) -> str:
+    if len(screen) <= MAX_SCREEN_CHARS:
+        return screen
+    return screen[:MAX_SCREEN_CHARS] + '... [truncated]"'
 
 
 def _plain(screen: str) -> str:
@@ -210,63 +430,209 @@ def _plain(screen: str) -> str:
     return re.sub(r'"#\d+ (\w+) ((?:[^"\\]|\\.)*)"', r'"\2 (\1)"', screen)
 
 
-def _stream(messages: list[dict[str, Any]]):  # -> Iterator[str]
+def _record_error(info: dict[str, str]) -> None:
+    STATE["last_error"] = info.get("message", "")
+    STATE["last_error_kind"] = info.get("kind", "")
+    STATE["last_error_hint"] = info.get("hint", "")
+
+
+def _clear_error() -> None:
+    STATE["last_error"] = ""
+    STATE["last_error_kind"] = ""
+    STATE["last_error_hint"] = ""
+
+
+def _record_context(conv: str, request: str, outcome: str, summary: str) -> None:
+    items = _RECENT_TASKS.setdefault(conv, [])
+    items.append(
+        {"request": request[:160], "outcome": outcome, "summary": summary[:200]}
+    )
+    if len(items) > MAX_HISTORY_PER_CONV:
+        del items[:-MAX_HISTORY_PER_CONV]
+
+
+def _context_summary(conv: str) -> str:
+    items = _RECENT_TASKS.get(conv) or []
+    if not items:
+        return ""
+    lines = [
+        f"- {it['request']} -> [{it['outcome']}] {it['summary']}" for it in items[-3:]
+    ]
+    return (
+        "\nRecent Pilot context (earlier requests, already finished):\n"
+        + "\n".join(lines)
+        + "\n"
+    )
+
+
+def _stream(messages: list[dict[str, Any]], stop: Any = None):  # -> Iterator[str]
     """Streamed text from Pilot's model, else the brain's (no tools: the commands are
-    the tools)."""
+    the tools). Adds bounded retries with backoff for transient errors strictly before
+    any output is yielded, and never retries auth/model/rate-limit errors."""
     import httpx
 
     from ultron.server import ultron_brain as b
 
-    url, headers, model = b._endpoint(b.BRAIN_MODEL)
+    url, headers, brain_model = b._endpoint(b.BRAIN_MODEL)
+    on_omni = _is_omniroute_active()
     body: dict[str, Any] = {
-        "model": model,
+        "model": brain_model,
         "messages": messages,
         "max_tokens": 400,
         "temperature": 0.1,
         "stream": True,
     }
     tries = [body]
-    if not headers:  # OmniRoute: Pilot's own model first, the brain's if that fails
+    if on_omni:
+        # OmniRoute: send reasoning_effort=none and try Pilot's model first,
+        # even when OMNIROUTE_API_KEY is configured.
         body["reasoning_effort"] = "none"
-        if time.time() > _SLOW["until"]:
+        if time.time() > _SLOW["until"] and MODEL and MODEL != brain_model:
             tries.insert(0, {**body, "model": MODEL})
+
     for i, req in enumerate(tries):
         last, began = i == len(tries) - 1, False
-        try:
-            for piece in _post(httpx, url, req, headers, None if last else FIRST_S):
-                began = True
-                yield piece
-            return
-        except (httpx.HTTPError, TimeoutError) as exc:
-            if began:  # never repeat a line it already wrote
-                raise
-            if last:  # worded for the user (no key, limit, unreachable), key-free
-                raise b._NoBrain(b._why_no_brain(exc, headers)) from exc
-            _SLOW["until"] = time.time() + SLOW_S
-            logger.warning("Pilot model %s failed; using the brain's", req["model"])
+        model_id = str(req["model"])
+        max_attempts = (1 + len(RETRY_DELAYS)) if last else 1
+        for attempt in range(max_attempts):
+            if stop is not None and getattr(stop, "why", ""):
+                return
+            STATE["active_model"] = model_id
+            STATE["fallback_used"] = i > 0
+            try:
+                for piece in _post(httpx, url, req, headers, None if last else FIRST_S):
+                    began = True
+                    yield piece
+                return
+            except (httpx.HTTPError, TimeoutError, ValueError) as exc:
+                if began:
+                    # Never retry or switch models once text/commands were emitted
+                    # (prevents duplicate actions).
+                    info = diag.classify_error(
+                        exc,
+                        headers,
+                        is_omniroute=on_omni,
+                        model=model_id,
+                        streaming=True,
+                    )
+                    _record_error(info)
+                    raise
+                if not last:
+                    _SLOW.update(
+                        until=time.time() + SLOW_S,
+                        model=model_id,
+                        reason=str(exc)[:120],
+                    )
+                    STATE["fallback_used"] = True
+                    logger.warning("Pilot model %s failed; using the brain's", model_id)
+                    break
+                # Last cloud model: retry only transient errors with bounded backoff.
+                if attempt < max_attempts - 1 and diag.is_retryable_error(exc):
+                    delay = RETRY_DELAYS[attempt]
+                    STATE["retries"] += 1
+                    _status(f"retrying in {delay:.1f}s", phase="retrying")
+                    logger.warning(
+                        "Pilot transient error on %s (%s); retrying in %.1fs",
+                        model_id,
+                        type(exc).__name__,
+                        delay,
+                    )
+                    if not _sleep_interruptible(delay, stop):
+                        return
+                    continue
+
+                info = diag.classify_error(
+                    exc,
+                    headers,
+                    is_omniroute=on_omni,
+                    model=model_id,
+                    streaming=True,
+                )
+                # Use existing local Ollama fallback ONLY when explicitly configured
+                # and the error is connectivity/availability (never hide auth/model errors).
+                local_model = _configured_local_model()
+                if (
+                    on_omni
+                    and local_model
+                    and info["kind"]
+                    in (diag.ERR_UNREACHABLE, diag.ERR_OVERLOADED, diag.ERR_TIMEOUT)
+                ):
+                    logger.warning(
+                        "Pilot cloud failed (%s); falling back to configured local model %s",
+                        info["kind"],
+                        local_model,
+                    )
+                    try:
+                        STATE["active_model"] = local_model
+                        STATE["fallback_used"] = True
+                        for piece in b._local_stream(messages):
+                            began = True
+                            yield piece
+                        return
+                    except Exception as local_exc:
+                        if began:
+                            raise
+                        logger.warning(
+                            "Pilot local fallback %s failed: %s", local_model, local_exc
+                        )
+                        if isinstance(local_exc, b._NoLocalModel):
+                            info = {
+                                "kind": diag.ERR_MODEL_UNAVAILABLE,
+                                "message": f"{info['message']} ({local_exc})",
+                                "hint": f"Run `ollama pull {local_model}` or fix your primary provider.",
+                            }
+
+                _record_error(info)
+                raise b._NoBrain(info["message"]) from exc
 
 
 def _post(  # noqa: ANN001
     httpx, url: str, body: dict[str, Any], headers: dict[str, str], first: float | None
 ):
     """The reply's text as it streams; TimeoutError if none came in `first` seconds
-    (OmniRoute's keepalives hide a silent model from the read timeout)."""
+    (OmniRoute's keepalives hide a silent model from the read timeout).
+    Raises ValueError on malformed JSON/SSE payloads or embedded provider errors."""
     began, waiting = time.time(), first is not None
     with httpx.stream(
-        "POST", url, json=body, headers=headers, timeout=httpx.Timeout(60, read=20)
+        "POST",
+        url,
+        json=body,
+        headers=headers,
+        timeout=httpx.Timeout(60, connect=3.0, read=20),
     ) as r:
         r.raise_for_status()  # before any text, so a fallback never repeats a line
         for line in r.iter_lines():
             if waiting and time.time() - began > first:
                 raise TimeoutError(f"no text from {body['model']} in {first} s")
-            if not line.startswith("data:") or line[5:].strip() == "[DONE]":
+            if not line.startswith("data:"):
                 continue
-            chunk = json.loads(line[5:])
+            raw = line[5:].strip()
+            if not raw or raw == "[DONE]":
+                continue
+            try:
+                chunk = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Invalid SSE JSON from provider: {exc}") from exc
+            if not isinstance(chunk, dict):
+                raise ValueError("Invalid SSE chunk: expected JSON object")
+            if chunk.get("error"):
+                err = chunk["error"]
+                msg = err.get("message") if isinstance(err, dict) else str(err)
+                raise ValueError(f"Provider stream error: {msg}")
             if chunk.get("model") == "keepalive":
                 continue
-            delta = ((chunk.get("choices") or [{}])[0].get("delta") or {}).get(
-                "content"
+            choices = chunk.get("choices")
+            if choices is None:
+                continue
+            if not isinstance(choices, list):
+                raise ValueError("Invalid response: choices must be a list")
+            first_choice = (
+                choices[0] if choices and isinstance(choices[0], dict) else {}
             )
+            delta_obj = first_choice.get("delta") or first_choice.get("message") or {}
+            if not isinstance(delta_obj, dict):
+                continue
+            delta = delta_obj.get("content")
             if delta:
                 waiting = False
                 yield delta
@@ -284,9 +650,11 @@ def _until_stopped(chunks, stop: _Stop):  # noqa: ANN001  -> Iterator[str]
                 if left.is_set():
                     return
                 got.put(("text", piece))
-            got.put(("end", None))
+            if not left.is_set():
+                got.put(("end", None))
         except Exception as exc:  # raised again below, in Pilot's own thread
-            got.put(("error", exc))
+            if not left.is_set():
+                got.put(("error", exc))
 
     threading.Thread(target=read, daemon=True, name="pilot-ai").start()
     try:
@@ -327,8 +695,8 @@ def _do(  # noqa: ANN001
 ) -> str:
     """Run one command in window `app` through the brain's tools."""
     if cmd == "wait":
-        time.sleep(a["ms"] / 1000)
-        return f"waited {a['ms']} ms"
+        _sleep_interruptible(a["ms"] / 1000, stop)
+        return f"waited {a['ms']} ms" if not stop.why else "wait cancelled"
     if cmd == "open":
         if _SITE.match(a["text"]):
             return run_tool(conv, "open_website", {"url_or_search": a["text"]}, said)
@@ -354,6 +722,11 @@ def _do(  # noqa: ANN001
 _OPEN_FIRST = re.compile(
     r"^(?:please\s+)?(?:open|launch|start|go to)\s+(.+?)"
     r"(?:\s*(?:,|\band then\b|\band\b)\s+(.+?))?[.!]?$",
+    re.I,
+)
+_NON_APP_OPEN = re.compile(
+    r"^(?:the\s+(?:first|second|third|last|next|previous|top|same|other|current)\b|"
+    r"(?:this|that|it|them|my\s+(?:email|inbox|mail|messages?|notifications?)|a\s+new\s+tab)\b)",
     re.I,
 )
 _NUMS = re.compile(r"\d[\d,.]*\d|\d")
@@ -391,8 +764,12 @@ def _label(cmd: str, a: dict[str, Any]) -> str:
     return "" if cmd == "type" else a.get("text", "")
 
 
+def _is_failure_result(result: str) -> bool:
+    return bool(_FAIL_RESULT.match(str(result or "").strip()))
+
+
 def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915  -> Iterator[str]
-    """Do the request, yielding what Ultron says. Ends on done, Esc twice or a nudge."""
+    """Do the request, yielding what Ultron says. Ends on done, Esc twice, cancel or nudge."""
     from ultron.server import desktop_control, ultron_brain
 
     run_tool = run_tool or ultron_brain._run_tool
@@ -400,7 +777,27 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
         yield "I'm already driving. Press Esc twice to stop me first."
         return
     stop = _Stop()
-    STATE.update(step=0, since=time.time(), took=0.0)
+    with _STOP_LOCK:
+        _ACTIVE_STOP["stop"] = stop
+    run_id = uuid.uuid4().hex[:10]
+    STATE.update(
+        run_id=run_id,
+        request=said[:200],
+        step=0,
+        round=0,
+        since=time.time(),
+        took=0.0,
+        phase="planning",
+        plan=[],
+        completed_steps=[],
+        failed_steps=[],
+        retries=0,
+        fallback_used=False,
+        stop_requested=False,
+        last_error="",
+        last_error_kind="",
+        last_error_hint="",
+    )
     desktop_control.HALT = lambda: bool(stop.why)  # Esc also ends a long typing
     desktop_control.GLIDE = True  # the pointer flies to each target, so you see it move
     if hasattr(desktop_control, "CURSOR"):  # the floating cursor starts at the pointer
@@ -420,11 +817,24 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
         )
         pilot_cursor.start()
     done_lines: list[str] = []
+    failed_keys: set[str] = set()
     opened = ""  # an app Pilot just opened: read that window, not whatever is in front
     linger = 2.5  # how long the cursor's last chip stays
 
-    def finish(text: str, state: str) -> str:
-        _status(state)
+    def finish(text: str, state: str, *, phase: str | None = None) -> str:
+        resolved_phase = phase or (
+            "completed"
+            if state == "done"
+            else "waiting_confirm"
+            if state == "waiting for your yes"
+            else "cancelled"
+            if state == "stopped"
+            else "failed"
+            if state == "error"
+            else state
+        )
+        _status(state, phase=resolved_phase)
+        _record_context(conv, said, resolved_phase, text)
         _cursor(
             state=state if state != "waiting for your yes" else "confirm",
             verb="",
@@ -435,27 +845,52 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
         return text
 
     try:
-        if first := _OPEN_FIRST.match(said.strip()):  # no model for the open itself
-            _status(f'open "{first[1]}"')
+        first = _OPEN_FIRST.match(said.strip())
+        if first and not _NON_APP_OPEN.match(
+            first[1].strip()
+        ):  # no model for the open itself
+            target = first[1].strip()
+            _status(f'open "{target}"', phase="executing")
             STATE["step"] = 1
-            _cursor(state="flying", verb="open", label=first[1][:40], step=1)
-            result = _do(conv, "open", {"text": first[1]}, said, stop, run_tool, "")
-            ok = not re.match(r"I couldn't|That isn't|Nothing to", result)
-            done_lines.append(f'open "{first[1]}" -> {result[:160]}')
+            STATE["plan"] = [f'open "{target}"']
+            _cursor(state="flying", verb="open", label=target[:40], step=1)
+            result = _do(conv, "open", {"text": target}, said, stop, run_tool, "")
+            ok = not _is_failure_result(result)
+            done_lines.append(f'open "{target}" -> {result[:160]}')
+            if ok:
+                STATE["completed_steps"].append(f'open "{target}"')
+            else:
+                STATE["failed_steps"].append(f'open "{target}": {result[:100]}')
+                failed_keys.add(action_key("open", {"text": target}, ""))
+            if stop.why:
+                yield finish(stop.why, "stopped", phase="cancelled")
+                return
             if result.startswith("Prepared but NOT done"):
-                yield finish(
-                    ultron_brain._announce(ultron_brain._DRAFTS[conv]),
-                    "waiting for your yes",
+                draft = ultron_brain._DRAFTS.get(conv)
+                msg = (
+                    ultron_brain._announce(draft)
+                    if draft is not None
+                    else "Say yes to continue, or cancel."
                 )
+                yield finish(msg, "waiting for your yes", phase="waiting_confirm")
                 return
             if ok and not first[2]:
-                yield finish(result, "done")
+                yield finish(result, "done", phase="completed")
                 return
-            opened = _opened_name(first[1]) if ok else ""
-        for _ in range(ROUNDS):
-            _status("looking")
+            opened = _opened_name(target) if ok else ""
+
+        ctx = _context_summary(conv)
+        for rnd in range(1, ROUNDS + 1):
+            if stop.why:
+                yield finish(stop.why, "stopped", phase="cancelled")
+                return
+            STATE["round"] = rnd
+            _status("looking", phase="planning")
             _cursor(state="thinking", verb="", label="looking", typed="")
-            screen, opened = _screen(conv, run_tool, opened), ""
+            screen, opened = _screen(conv, run_tool, opened, stop), ""
+            if stop.why:
+                yield finish(stop.why, "stopped", phase="cancelled")
+                return
             # Act in the window just read, even if another one jumps in front meanwhile.
             m = _WINDOW.search(screen)
             app = json.loads(f'"{m[1]}"') if m else ""
@@ -463,18 +898,25 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
                 {"role": "system", "content": PROMPT},
                 {
                     "role": "user",
-                    "content": f"Request: {said}\n\nDone so far:\n"
+                    "content": f"Request: {said}\n{ctx}\nDone so far:\n"
                     + ("\n".join(done_lines[-12:]) or "(nothing yet)")
                     + f"\n\nScreen now:\n{screen}",
                 },
             ]
             acted = False
-            for line in _lines(_until_stopped(_stream(msgs), stop)):
+            seen_in_round: set[str] = set()
+            STATE["plan"] = []
+            try:
+                stream = _stream(msgs, stop)
+            except TypeError:
+                # Backwards compatibility for tests/fakes monkeypatching _stream(msgs).
+                stream = _stream(msgs)
+            for line in _lines(_until_stopped(stream, stop)):
                 step = parse(line)
                 if step is None:
                     continue
                 cmd, a = step
-                if stop.why:  # Esc twice, any time
+                if stop.why:  # Esc twice or cancel, any time
                     break
                 if not acted:  # moving the mouse while the model thinks is fine
                     stop.mark()
@@ -486,11 +928,25 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
                 if cmd == "done":
                     # claimed right after acting: fine if the screen shows its numbers,
                     # else look again with the model before believing it
-                    if acted and not _seen(a["text"], _screen(conv, run_tool)):
+                    if acted and not _seen(
+                        a["text"], _screen(conv, run_tool, stop=stop)
+                    ):
                         break
-                    yield finish(a["text"], "done")
+                    yield finish(a["text"], "done", phase="completed")
                     return
-                _status(line.strip()[:60])
+                ok_cmd, skip_why = validate_command(
+                    cmd, a, app, seen_in_round, failed_keys
+                )
+                if not ok_cmd:
+                    logger.info(
+                        "Pilot skipped command %r: %s", line.strip()[:80], skip_why
+                    )
+                    done_lines.append(f"{line.strip()} -> skipped ({skip_why})")
+                    continue
+                clean_line = line.strip()[:60]
+                seen_in_round.add(action_key(cmd, a, app))
+                STATE["plan"].append(clean_line)
+                _status(clean_line, phase="executing")
                 STATE["step"] += 1
                 _cursor(
                     state="flying",
@@ -503,44 +959,78 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
                 result = _do(conv, cmd, a, said, stop, run_tool, app)
                 _cursor(state="idle")
                 stop.mark()
-                done_lines.append(f"{line.strip()} -> {result[:160]}")
+                done_lines.append(f"{clean_line} -> {result[:160]}")
                 acted = True
+                if stop.why:
+                    break
                 if result.startswith("Prepared but NOT done"):
                     linger = 8.0
-                    yield finish(
-                        ultron_brain._announce(ultron_brain._DRAFTS[conv]),
-                        "waiting for your yes",
+                    draft = ultron_brain._DRAFTS.get(conv)
+                    msg = (
+                        ultron_brain._announce(draft)
+                        if draft is not None
+                        else "Say yes to continue, or cancel."
                     )
+                    yield finish(msg, "waiting for your yes", phase="waiting_confirm")
                     return
+                if _is_failure_result(result):
+                    STATE["failed_steps"].append(f"{clean_line}: {result[:100]}")
+                    if cmd not in _REPEATABLE:
+                        failed_keys.add(action_key(cmd, a, app))
+                    # Re-observe the screen before running any more queued steps.
+                    break
+                if _NO_CHANGE in result.lower() and cmd not in _REPEATABLE:
+                    failed_keys.add(action_key(cmd, a, app))
+                STATE["completed_steps"].append(clean_line)
                 if cmd in _CHANGES:
                     opened = _opened_name(a["text"])
                     break  # look at the new screen before going on
             if stop.why:
-                yield finish(stop.why, "stopped")
+                yield finish(stop.why, "stopped", phase="cancelled")
                 return
-            if not acted:  # the model wrote no command: say so, never a bare "Done."
+            if (
+                not acted
+            ):  # the model wrote no valid command: say so, never a bare "Done."
                 last = done_lines[-1].split(" -> ", 1)[-1] if done_lines else ""
-                failed = re.match(r"I couldn't|I can't|That isn't", last)
+                failed = _is_failure_result(last)
                 yield finish(
                     last
                     if failed
                     else "I couldn't work out what to do next, so I stopped.",
                     "stopped",
+                    phase="failed" if failed else "cancelled",
                 )
                 return
         yield finish(
-            "I stopped after several steps; tell me if there's more to do.", "done"
+            "I stopped after several steps; tell me if there's more to do.",
+            "done",
+            phase="completed",
         )
     except Exception as exc:
         logger.warning("Pilot run failed: %s", exc)
         _cursor(state="error")
-        why = str(exc) if isinstance(exc, ultron_brain._NoBrain) else ""
-        yield finish(
-            why
-            or "Pilot mode hit a problem talking to my brain. Try again in a moment.",
-            "error",
-        )
+        if isinstance(exc, ultron_brain._NoBrain):
+            why = str(exc)
+            if not STATE["last_error"]:
+                STATE["last_error"] = why
+                STATE["last_error_kind"] = STATE["last_error_kind"] or diag.ERR_UNKNOWN
+        else:
+            info = diag.classify_error(
+                exc,
+                is_omniroute=_is_omniroute_active(),
+                model=STATE["active_model"] or MODEL,
+            )
+            why = (
+                "Pilot mode hit a problem talking to my brain. Try again in a moment."
+                if info["kind"] == diag.ERR_UNKNOWN
+                else info["message"]
+            )
+            _record_error({**info, "message": why})
+        yield finish(why, "error", phase="failed")
     finally:
+        with _STOP_LOCK:
+            if _ACTIVE_STOP.get("stop") is stop:
+                _ACTIVE_STOP["stop"] = None
         desktop_control.GLIDE = False
         desktop_control.HALT = lambda: False
         stop.close()
@@ -563,6 +1053,10 @@ if __name__ == "__main__":  # self-check of the command parser
     assert parse("press Ctrl + T") == ("press", {"keys": "ctrl+t"})
     assert parse("scroll up") == ("scroll", {"keys": "pageup"})
     assert parse("wait 9000") == ("wait", {"ms": 3000})
+    assert parse('- click "Equals"') == (
+        "click",
+        {"id": None, "name": "Equals", "double": False, "right": False},
+    )
     assert parse("I will now click") is None and parse("click") is None
     m = _OPEN_FIRST.match("Open Calculator and add 12 and 30")
     assert (m[1], m[2]) == ("Calculator", "add 12 and 30")

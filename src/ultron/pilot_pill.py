@@ -34,9 +34,15 @@ def _font(name: str, size: int, variation: str = "") -> ImageFont.FreeTypeFont:
 
 
 def mood(status: str) -> str:
-    if status in ("done",):
+    if status in ("done", "completed"):
         return "done"
-    if status in ("stopped", "error") or status.startswith("waiting"):
+    if status in (
+        "stopped",
+        "error",
+        "cancelled",
+        "cancelling",
+        "failed",
+    ) or status.startswith("waiting"):
         return "halt"
     return "busy"
 

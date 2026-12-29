@@ -38,29 +38,40 @@ def test_a_provider_saved_only_in_the_key_file(monkeypatch):
 
 
 def test_omniroute_up_and_down(monkeypatch):
+    from ultron.server import pilot_mode
+
     monkeypatch.delenv("ULTRON_PROVIDER", raising=False)
     monkeypatch.delenv("OMNIROUTE_URL", raising=False)
     monkeypatch.delenv("OMNIROUTE_API_KEY", raising=False)
     monkeypatch.setattr(b, "OMNIROUTE", "http://127.0.0.1:20128")
     monkeypatch.setattr("ultron.server.cloud_router._load_keys", lambda: {})
 
-    def answer(status):
-        return lambda url, headers, timeout: types.SimpleNamespace(status_code=status)
+    def answer(status, payload=None):
+        def _get(url, headers, timeout):
+            req = httpx.Request("GET", url)
+            if payload is not None:
+                return httpx.Response(status, json=payload, request=req)
+            return httpx.Response(status, request=req)
 
-    monkeypatch.setattr(httpx, "get", answer(200))
+        return _get
+
+    monkeypatch.setattr(httpx, "get", answer(200, {"data": [{"id": pilot_mode.MODEL}]}))
     assert d._check_cloud_brain().status == "ok"
+    monkeypatch.setattr(httpx, "get", answer(200, {"data": [{"id": "other-model"}]}))
+    warn_model = d._check_cloud_brain()
+    assert warn_model.status == "warn" and "unavailable" in warn_model.message
     monkeypatch.setattr(httpx, "get", answer(401))
-    assert d._check_cloud_brain().message == "OmniRoute answers 401"
+    assert "authentication" in d._check_cloud_brain().message.lower()
     monkeypatch.setenv("OMNIROUTE_URL", "https://router.example.com/v1")
     assert "not contacted" in d._check_cloud_brain().message
-    assert d._check_cloud_brain(probe_remote=True).message == "OmniRoute answers 401"
+    assert "authentication" in d._check_cloud_brain(probe_remote=True).message.lower()
     monkeypatch.delenv("OMNIROUTE_URL")
 
     def down(url, headers, timeout):
         raise httpx.ConnectError("refused")
 
     monkeypatch.setattr(httpx, "get", down)
-    assert d._check_cloud_brain().message == "OmniRoute does not answer"
+    assert "unreachable" in d._check_cloud_brain().message.lower()
     monkeypatch.setattr(b, "PROVIDERS", None)
     monkeypatch.setenv("ULTRON_PROVIDER", "gemini")
     assert d._check_cloud_brain().message.startswith("Could not check")

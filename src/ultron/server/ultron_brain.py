@@ -795,18 +795,26 @@ def _unsigned(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
-def _why_no_brain(exc: Exception, headers: dict[str, str]) -> str:
+def _why_no_brain(
+    exc: Exception,
+    headers: dict[str, str],
+    *,
+    is_omniroute: bool | None = None,
+    model: str = "",
+    streaming: bool = False,
+) -> str:
     """What the user can do about a cloud failure, with nothing from the key in it."""
-    status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else 0
-    if headers.get("Authorization", "").strip() == "Bearer":
-        return "My AI key is missing. Add your provider's key to cloud-keys.env and restart me."
-    if status in (401, 403):
-        return "My AI provider didn't accept the key. Check it in cloud-keys.env and restart me."
-    if status == 429:
-        return "I've reached my AI provider's usage limit. Try again later."
-    if status >= 500:
-        return "My AI provider is overloaded right now. Try again in a moment."
-    return "I can't reach my AI brain right now. Details are in desktop-services.log."
+    from ultron.server import omniroute_diag
+
+    if is_omniroute is None:
+        is_omniroute = os.environ.get("ULTRON_PROVIDER", "").strip().lower() not in PROVIDERS
+    return omniroute_diag.classify_error(
+        exc,
+        headers,
+        is_omniroute=is_omniroute,
+        model=model,
+        streaming=streaming,
+    )["message"]
 
 
 def _chat_stream(  # -> Generator[str, None, dict]
@@ -866,6 +874,12 @@ def _chat_stream(  # -> Generator[str, None, dict]
                 if data == "[DONE]":
                     break
                 chunk = json.loads(data)
+                if not isinstance(chunk, dict):
+                    raise ValueError("Invalid SSE chunk: expected JSON object")
+                if chunk.get("error"):
+                    err = chunk["error"]
+                    msg = err.get("message") if isinstance(err, dict) else str(err)
+                    raise ValueError(f"Provider stream error: {msg}")
                 if chunk.get("model") == "keepalive":  # OmniRoute's wait-ping
                     continue
                 if not _BRAIN.get("t") or _BRAIN["t"] != t:  # first chunk
@@ -943,7 +957,16 @@ def _chat_stream(  # -> Generator[str, None, dict]
                     messages, own_browser, model, effort, waits[1:], local_down=True
                 )
             )
-        raise _NoBrain(_why_no_brain(exc, headers)) from exc
+        is_omni = url == f"{OMNIROUTE}/v1/chat/completions"
+        raise _NoBrain(
+            _why_no_brain(
+                exc,
+                headers,
+                is_omniroute=is_omni,
+                model=model_id,
+                streaming=True,
+            )
+        ) from exc
     return {
         "role": "assistant",
         "content": content,
@@ -2438,7 +2461,37 @@ def ultron_pilot(request: Request, on: bool) -> dict[str, Any]:
     _check(request)
     from ultron.server import pilot_mode
 
-    return {"say": _pilot(on), "on": pilot_mode.STATE["on"]}
+    return {
+        "say": _pilot(on),
+        "on": pilot_mode.STATE["on"],
+        "phase": pilot_mode.STATE["phase"],
+    }
+
+
+@ultron_router.get("/v1/ultron/pilot/status")
+def ultron_pilot_status(request: Request, refresh: bool = False) -> dict[str, Any]:
+    """Verified provider connectivity, model availability, and Pilot execution state."""
+    _check(request)
+    from ultron.server import pilot_mode
+
+    return pilot_mode.status(refresh=refresh)
+
+
+@ultron_router.post("/v1/ultron/pilot/stop")
+def ultron_pilot_stop(request: Request, off: bool = False) -> dict[str, Any]:
+    """Safely cancel an active Pilot run (and optionally switch Pilot mode off)."""
+    _check(request)
+    from ultron.server import pilot_mode
+
+    stopped = pilot_mode.stop_run("Stopped at your request.")
+    if off:
+        pilot_mode.set_on(False)
+    return {
+        "stopped": stopped,
+        "on": pilot_mode.STATE["on"],
+        "phase": pilot_mode.STATE["phase"],
+        "status": pilot_mode.STATE["status"],
+    }
 
 
 @ultron_router.post("/v1/ultron/sentinel")
@@ -2493,13 +2546,26 @@ def machine_stats(sample: float | None = None) -> dict[str, Any]:
 def ultron_stats(request: Request) -> dict[str, Any]:
     """Live stats plus the self test and system check, for the HUD. Read-only."""
     _check(request)
-    from ultron.server import self_dev
+    from ultron.server import pilot_mode, self_dev
 
     return {
         **machine_stats(),
         **self_dev.board(),
         "activity": self_dev.activity(),
         "actions": recent_actions(5),  # already redacted when logged
+        "provider": pilot_mode.STATE.get("provider"),
+        "pilot": {
+            "on": pilot_mode.active(),
+            "running": pilot_mode._RUN.locked(),
+            "phase": pilot_mode.STATE["phase"],
+            "status": pilot_mode.STATE["status"],
+            "step": pilot_mode.STATE["step"],
+            "active_model": pilot_mode.STATE["active_model"],
+            "fallback_used": pilot_mode.STATE["fallback_used"],
+            "last_error": pilot_mode.STATE["last_error"],
+            "last_error_kind": pilot_mode.STATE["last_error_kind"],
+            "last_error_hint": pilot_mode.STATE["last_error_hint"],
+        },
     }
 
 
@@ -2858,6 +2924,18 @@ def ultron_events(
         "pilot_step": pilot_mode.STATE["step"],
         "pilot_since": pilot_mode.STATE["since"],
         "pilot_took": pilot_mode.STATE["took"],
+        "pilot_phase": pilot_mode.STATE["phase"],
+        "pilot_running": pilot_mode._RUN.locked(),
+        "pilot_model": pilot_mode.STATE["active_model"],
+        "pilot_fallback": pilot_mode.STATE["fallback_used"],
+        "pilot_error": pilot_mode.STATE["last_error"],
+        "pilot_error_kind": pilot_mode.STATE["last_error_kind"],
+        "pilot_error_hint": pilot_mode.STATE["last_error_hint"],
+        "pilot_provider_connected": (
+            pilot_mode.STATE["provider"]["connected"]
+            if isinstance(pilot_mode.STATE.get("provider"), dict)
+            else None
+        ),
         "owner_lock": owner_lock.locked(),
     }
 

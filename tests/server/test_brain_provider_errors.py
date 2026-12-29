@@ -149,7 +149,7 @@ def test_omniroute_is_never_retried_here(cloud, key):
         ([429], "k", "usage limit"),
         ([401], "k", "didn't accept the key"),
         ([401], "", "key is missing"),
-        ([400], "k", "can't reach my AI brain"),
+        ([400], "k", "rejected the request as invalid"),
     ],
 )
 def test_without_a_brain_it_says_why(cloud, replies, key, said):

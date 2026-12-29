@@ -363,8 +363,6 @@ def _check_cloud_brain(*, probe_remote: bool = False) -> CheckResult:
 
     Says only whether a key is there, never the key.
     """
-    import httpx
-
     try:
         from ultron.server import ultron_brain
         from ultron.server.cloud_router import _load_keys
@@ -389,20 +387,30 @@ def _check_cloud_brain(*, probe_remote: bool = False) -> CheckResult:
                 "OmniRoute is on another device, not contacted",
                 details="Use --probe-remote to check it.",
             )
+        from ultron.server import omniroute_diag, pilot_mode
+
         key = env.get("OMNIROUTE_API_KEY", "").strip()
         headers = {"Authorization": f"Bearer {key}"} if key else {}
-        reply = httpx.get(f"{url}/v1/models", headers=headers, timeout=3)
-        if reply.status_code >= 400:
-            return CheckResult(
-                "Cloud brain", "warn", f"OmniRoute answers {reply.status_code}"
-            )
-        return CheckResult("Cloud brain", "ok", "OmniRoute answers")
-    except httpx.HTTPError:
+        info = omniroute_diag.probe_provider(
+            chat_url=f"{url}/v1/chat/completions",
+            headers=headers,
+            configured_model=pilot_mode.MODEL,
+            brain_model=env.get("ULTRON_BRAIN_MODEL", "").strip()
+            or ultron_brain.BRAIN_MODEL,
+            is_omniroute=True,
+            provider_name="omniroute",
+            timeout=3.0,
+            force_refresh=True,
+            local_fallback=env.get("OMNIROUTE_LOCAL_FALLBACK", "").strip(),
+        )
+        if info["connected"]:
+            return CheckResult("Cloud brain", "ok", info["message"])
         return CheckResult(
             "Cloud brain",
             "warn",
-            "OmniRoute does not answer",
-            details="Start OmniRoute, or set ULTRON_PROVIDER and its key.",
+            info["message"],
+            details=info["hint"]
+            or "Start OmniRoute, or set ULTRON_PROVIDER and its key.",
         )
     except Exception as exc:
         return CheckResult("Cloud brain", "warn", f"Could not check: {exc}")

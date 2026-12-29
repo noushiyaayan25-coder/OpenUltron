@@ -298,18 +298,59 @@ export function UltronPage() {
   const [vision, setVision] = useState(false);
   // Pilot mode: Ultron drives the PC; the server owns it, so this only mirrors and switches it.
   const [pilot, setPilot] = useState('');
+  const [pilotMeta, setPilotMeta] = useState<{
+    phase: string; running: boolean; step: number; model: string; fallback: boolean;
+    error: string; errorKind: string; errorHint: string; providerConnected: boolean | null;
+  }>({ phase: 'idle', running: false, step: 0, model: '', fallback: false, error: '', errorKind: '', errorHint: '', providerConnected: null });
+  const [checkingProvider, setCheckingProvider] = useState(false);
   // On a phone, Pilot works in other apps (lib/pilot.ts). It asks for support at every switch-on.
   const [flying, setFlying] = useState(false);
   const flyingRef = useRef(flying);
   flyingRef.current = flying;
   const [pilotCard, setPilotCard] = useState<'old' | 'off' | 'ready' | null>(null);
   const tapPilot = () => (flyingRef.current ? setFlying(false) : void pilotState().then(setPilotCard));
+  const checkPilot = useCallback((refresh = true) => {
+    setCheckingProvider(true);
+    return fetch(`${hub()}/v1/ultron/pilot/status?refresh=${refresh}`, { headers: authHeaders() })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (!d) return;
+        setPilot(d.on ? d.status || 'ready' : '');
+        setPilotMeta({
+          phase: d.phase || 'idle',
+          running: !!d.running,
+          step: d.step || 0,
+          model: d.active_model || d.provider?.configured_model || '',
+          fallback: !!d.fallback_used,
+          error: d.last_error || (!d.provider?.connected && d.provider?.message ? d.provider.message : ''),
+          errorKind: d.last_error_kind || (!d.provider?.connected ? d.provider?.state || '' : ''),
+          errorHint: d.last_error_hint || (!d.provider?.connected ? d.provider?.hint || '' : ''),
+          providerConnected: typeof d.provider?.connected === 'boolean' ? d.provider.connected : null,
+        });
+      })
+      .catch(() => undefined)
+      .finally(() => setCheckingProvider(false));
+  }, []);
+  useEffect(() => {
+    if (!onPhone()) void checkPilot(false);
+  }, [checkPilot]);
+  const stopPilot = () =>
+    fetch(`${hub()}/v1/ultron/pilot/stop`, { method: 'POST', headers: authHeaders() })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (!d) return;
+        setPilot(d.on ? d.status || 'stopped' : '');
+        setPilotMeta((m) => ({ ...m, phase: d.phase || 'cancelled', running: false }));
+      })
+      .catch(() => undefined);
   const togglePilot = () =>
     fetch(`${hub()}/v1/ultron/pilot?on=${!pilot}`, { method: 'POST', headers: authHeaders() })
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (!d) return;
         setPilot(d.on ? 'ready' : '');
+        setPilotMeta((m) => ({ ...m, phase: d.phase || (d.on ? 'ready' : 'idle') }));
+        if (d.on) void checkPilot(true);
         void announce(d.say);
       })
       .catch(() => undefined);
@@ -503,6 +544,17 @@ export function UltronPage() {
     activity?: string;
     actions?: { ts: number; tool: string; args: string; result: string }[];
     health?: { score: number; at: number; items: { name: string; score: number; detail: string }[] } | null;
+    provider?: {
+      provider: string; state: string; connected: boolean; reachable: boolean;
+      configured_model: string; model_available: boolean | null;
+      auth_required: boolean | null; auth_ok: boolean | null;
+      message: string; hint: string; latency_ms?: number;
+    } | null;
+    pilot?: {
+      on: boolean; running: boolean; phase: string; status: string; step: number;
+      active_model: string; fallback_used: boolean;
+      last_error: string; last_error_kind: string; last_error_hint: string;
+    };
   };
   const [stats, setStats] = useState<Stats | null>(null);
   const [cpuHist, setCpuHist] = useState<number[]>([]);
@@ -1231,6 +1283,19 @@ export function UltronPage() {
         .then((d) => {
           if (!onPhone() && (d?.look === 'humanoid' || d?.look === 'orb')) setLookState(d.look);
           setPilot(d?.pilot_on ? d.pilot_status || 'ready' : '');
+          if (d && ('pilot_phase' in d || 'pilot_error' in d)) {
+            setPilotMeta({
+              phase: d.pilot_phase || (d.pilot_on ? 'ready' : 'idle'),
+              running: !!d.pilot_running,
+              step: d.pilot_step || 0,
+              model: d.pilot_model || '',
+              fallback: !!d.pilot_fallback,
+              error: d.pilot_error || '',
+              errorKind: d.pilot_error_kind || '',
+              errorHint: d.pilot_error_hint || '',
+              providerConnected: typeof d.pilot_provider_connected === 'boolean' ? d.pilot_provider_connected : null,
+            });
+          }
           // "learn my voice" said to the desktop app: open the voice setup here
           const at = d?.voice_setup_at ?? 0;
           if (voiceSetupSeen.current >= 0 && at > voiceSetupSeen.current) setTour(VOICE);
@@ -1863,10 +1928,32 @@ export function UltronPage() {
                 aria-pressed={!!pilot}
                 title="Pilot mode: tell Ultron what to do and it drives your mouse and keyboard. Esc twice stops it."
               >
-                <Crosshair size={16} aria-hidden /> {pilot ? `Pilot · ${pilot.slice(0, 28)}` : 'Pilot mode'}
+                <Crosshair size={16} aria-hidden /> {pilot ? `Pilot · ${pilotMeta.running && pilotMeta.phase ? pilotMeta.phase : pilot.slice(0, 24)}` : 'Pilot mode'}
+              </button>
+            )}
+            {!onPhone() && pilotMeta.running && (
+              <button
+                className="jv-vis-pill jv-pilot-stop"
+                onClick={stopPilot}
+                title="Stop the current Pilot task safely"
+              >
+                Stop{pilotMeta.step ? ` · #${pilotMeta.step}` : ''}
               </button>
             )}
           </div>
+          {!onPhone() && (pilot || pilotMeta.error) && (
+            <div className={`jv-pilot-diag ${pilotMeta.error ? 'jv-pilot-err' : ''}`} aria-live="polite">
+              <span>
+                {pilotMeta.error
+                  ? pilotMeta.error
+                  : `Pilot ${pilotMeta.phase}${pilotMeta.step ? ` · step ${pilotMeta.step}` : ''}${pilotMeta.model ? ` · ${pilotMeta.model.split('/').pop()}` : ''}${pilotMeta.fallback ? ' (fallback)' : ''}`}
+              </span>
+              {pilotMeta.errorHint && <small>{pilotMeta.errorHint}</small>}
+              <button type="button" className="jv-pilot-check" onClick={() => void checkPilot(true)} disabled={checkingProvider}>
+                {checkingProvider ? 'Checking…' : 'Check'}
+              </button>
+            </div>
+          )}
           <p className="jv-live" aria-live="polite">{heardLive && `“${heardLive}”`}</p>
         </div>
 
@@ -1904,8 +1991,28 @@ export function UltronPage() {
             </div>
           )}
           <dl>
+            <dt>Provider</dt>
+            <dd title={stats?.provider?.message || 'Click Check to verify provider connectivity'}>
+              {stats?.provider
+                ? stats.provider.connected
+                  ? `${stats.provider.provider} · connected`
+                  : `${stats.provider.provider} · ${stats.provider.state.replace(/_/g, ' ')}`
+                : pilotMeta.providerConnected === true
+                  ? 'connected'
+                  : pilotMeta.providerConnected === false
+                    ? (pilotMeta.errorKind || 'unavailable').replace(/_/g, ' ')
+                    : 'unverified'}
+            </dd>
             <dt>Model</dt>
-            <dd title={stats?.model}>{stats?.model ? stats.model.split('/').pop() : settings.model === 'ultron-free' ? 'Cloud · auto-fallback' : 'Local only'}</dd>
+            <dd title={stats?.model || pilotMeta.model || stats?.provider?.configured_model}>
+              {stats?.model
+                ? stats.model.split('/').pop()
+                : pilotMeta.model
+                  ? pilotMeta.model.split('/').pop()
+                  : stats?.provider?.configured_model
+                    ? stats.provider.configured_model.split('/').pop()
+                    : settings.model || 'unverified'}
+            </dd>
             {stats?.gpu && <><dt>Graphics</dt><dd>{stats.gpu.name}</dd></>}
             <dt>Speed</dt>
             <dd>{!stats ? 'connecting…' : stats.reply_ms ? `${(stats.reply_ms / 1000).toFixed(1)} s to first word` : 'no reply yet'}</dd>
@@ -2570,6 +2677,17 @@ const CSS = `
 .jv-vis-pill{display:inline-flex;align-items:center;gap:8px;padding:9px 18px;border-radius:999px;border:1px solid var(--acc);
   background:rgba(0,0,0,.45);color:#fff;font:600 13px/1 inherit;letter-spacing:.08em;text-transform:uppercase;cursor:pointer}
 .jv-vis-pill:hover,.jv-vis-pill.jv-on{background:var(--acc);box-shadow:0 0 18px var(--acc)}
+.jv-pilot-stop{border-color:#ffb02e;color:#ffd08a}
+.jv-pilot-stop:hover{background:#ffb02e;color:#111;box-shadow:0 0 14px rgba(255,176,46,.6)}
+.jv-pilot-diag{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:6px 10px;max-width:min(540px,88vw);
+  padding:6px 12px;border-radius:10px;border:1px solid var(--line);background:rgba(0,0,0,.48);
+  color:var(--muted);font:12px/1.35 "Cascadia Mono",Consolas,monospace;text-align:center}
+.jv-pilot-diag.jv-pilot-err{border-color:rgba(255,59,59,.55);color:#ffb4a8}
+.jv-pilot-diag small{width:100%;font-size:11px;opacity:.85}
+.jv-pilot-check{padding:2px 9px;border-radius:999px;border:1px solid var(--line);background:transparent;
+  color:inherit;font:600 10px/1.4 inherit;letter-spacing:.08em;text-transform:uppercase;cursor:pointer}
+.jv-pilot-check:hover:not(:disabled){border-color:var(--acc);color:#fff}
+.jv-pilot-check:disabled{opacity:.5;cursor:default}
 .jv-icon-on{color:#fff;background:var(--acc)}
 .jv-vision-full{background:transparent}
 .jv-vision-full .jv-grid,.jv-vision-full .jv-humanoid{display:none}
