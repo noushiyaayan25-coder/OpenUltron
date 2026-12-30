@@ -439,6 +439,7 @@ def test_click_verification_distinguishes_focus_change_and_no_atspi(monkeypatch)
 
 def test_elements_without_atspi_and_missing_ocr_report_honestly(monkeypatch):
     _setup_x11(monkeypatch)  # no AT-SPI2, no screenshot, no tesseract
+    monkeypatch.setattr(dcl, "_select_screenshot_backend", lambda: "")
     win = dcl.WindowInfo(handle=10, title="Plain App", x=0, y=0, w=500, h=400)
     monkeypatch.setattr(dcl, "_window", lambda _app="": win)
     monkeypatch.setattr(dcl, "focus", lambda _wid: True)
@@ -682,7 +683,10 @@ def test_pc_control_linux_open_app_desktop_entries_and_system_status(
     # system_status and startup_apps do not fail on Linux
     status = pc_control.run("system_status", {}, "")
     assert "ram_used_pct" in status and "disk_c_free_gb" in status
-    assert pc_control.run("startup_apps", {}, "") == {"startup_apps": []}
+    startup = pc_control.run("startup_apps", {}, "")
+    assert isinstance(startup.get("startup_apps"), list)
+    for entry in startup["startup_apps"]:
+        assert {"name", "enabled", "scope"} <= entry.keys()
 
 
 # -- 9. Live VM X11 smoke test (virtual display only) ------------------------------

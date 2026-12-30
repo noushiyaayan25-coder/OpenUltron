@@ -2,6 +2,7 @@ from ultron.server import browser_control as bc
 
 
 def _install(tmp_path, monkeypatch, relative):
+    monkeypatch.setattr(bc.sys, "platform", "win32")
     for key in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
         monkeypatch.setenv(key, str(tmp_path))
     if relative:

@@ -249,20 +249,28 @@ def stop(procs: list) -> None:
 
 
 def start_app() -> subprocess.Popen:
-    exe = Path(sys.executable).with_name("pythonw.exe")
+    exe = (
+        Path(sys.executable).with_name("pythonw.exe")
+        if sys.platform == "win32"
+        else Path(sys.executable)
+    )
     if not exe.exists():
         exe = Path(sys.executable)
-    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
-        subprocess, "CREATE_NEW_PROCESS_GROUP", 0
-    )
+    kwargs: dict = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        )
+    else:
+        kwargs["start_new_session"] = True
     return subprocess.Popen(
         [str(exe), "-m", "ultron.ultron_desktop", "--open"],
         cwd=ROOT,
-        creationflags=flags,
         close_fds=True,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        **kwargs,
     )
 
 
@@ -329,7 +337,9 @@ def show_log_tail(log: Path, offset: int) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="Start Ultron.cmd")
+    ap = argparse.ArgumentParser(
+        prog="Start Ultron.cmd" if sys.platform == "win32" else "ultron-launcher"
+    )
     ap.add_argument(
         "--setup", action="store_true", help="ask the setup questions again"
     )
@@ -369,9 +379,13 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         stop(running)
         if desktop_processes():
-            say(
-                "[X] It didn't stop. End pythonw.exe in Task Manager, then start again."
+            hint = (
+                "End pythonw.exe in Task Manager"
+                if sys.platform == "win32"
+                else "Kill the stuck ultron.ultron_desktop process "
+                "(pkill -f ultron.ultron_desktop)"
             )
+            say(f"[X] It didn't stop. {hint}, then start again.")
             return 1
         say("  Stopped.")
 

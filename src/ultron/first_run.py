@@ -16,6 +16,7 @@ import getpass
 import json
 import os
 import shutil
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,7 +33,11 @@ DEFAULT_LOCAL_MODEL = "qwen3.5:2b"  # small, runs on CPU, and can read images
 DEFAULT_OLLAMA = "http://localhost:11434"
 # Ollama's address, the model that answers locally, the model that reads the screen.
 LOCAL_KEYS = ("OLLAMA_HOST", "OMNIROUTE_LOCAL_FALLBACK", "ULTRON_VISION_MODEL")
-SETUP_HINT = "Start Ultron.cmd --setup"
+SETUP_HINT = (
+    "Start Ultron.cmd --setup"
+    if sys.platform == "win32"
+    else "ultron launcher --setup (or: python3 -m ultron.launcher --setup)"
+)
 
 
 def keys_file() -> Path:

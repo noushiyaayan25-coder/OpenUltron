@@ -22,15 +22,34 @@ ACCENT = {  # by state: working/ready red, done green, stopped or waiting amber
 }
 
 
+_FONT_FALLBACKS = {
+    "bahnschrift.ttf": (
+        "bahnschrift.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    ),
+    "CascadiaMono.ttf": (
+        "CascadiaMono.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    ),
+}
+
+
 @functools.cache
 def _font(name: str, size: int, variation: str = "") -> ImageFont.FreeTypeFont:
-    try:
-        f = ImageFont.truetype(name, size)
-        if variation:
-            f.set_variation_by_name(variation)
-        return f
-    except OSError:  # a font this PC lacks
-        return ImageFont.load_default(size)
+    for candidate in _FONT_FALLBACKS.get(name, (name,)):
+        try:
+            f = ImageFont.truetype(candidate, size)
+            if variation and candidate == name:
+                try:
+                    f.set_variation_by_name(variation)
+                except (OSError, ValueError):
+                    pass
+            return f
+        except OSError:  # a font this PC lacks
+            continue
+    return ImageFont.load_default(size)
 
 
 def mood(status: str) -> str:

@@ -85,8 +85,53 @@ def _db() -> sqlite3.Connection:
     return con
 
 
+def _linux_foreground_app() -> str | None:
+    """Friendly name of the foreground X11 app on Linux, or None if unavailable/idle."""
+    import os
+    import shutil
+    import subprocess
+
+    import psutil
+
+    if not os.environ.get("DISPLAY"):
+        return None
+    if xprintidle := shutil.which("xprintidle"):
+        try:
+            r = subprocess.run(
+                [xprintidle], capture_output=True, text=True, timeout=2
+            )
+            if r.returncode == 0 and float(r.stdout.strip()) / 1000 > IDLE_LIMIT_S:
+                return None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    xdotool = shutil.which("xdotool")
+    if not xdotool:
+        return None
+    try:
+        r = subprocess.run(
+            [xdotool, "getactivewindow", "getwindowpid"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        if r.returncode != 0 or not r.stdout.strip().isdigit():
+            return None
+        pid = int(r.stdout.strip())
+        exe = psutil.Process(pid).name()
+    except (psutil.Error, OSError, ValueError, subprocess.SubprocessError):
+        return None
+    key = exe.lower().removesuffix(".exe")
+    if key in _IGNORE or key in ("gnome-shell", "kwin_x11", "kwin_wayland"):
+        return None
+    return _NAMES.get(key, key.replace("_", " ").title())
+
+
 def _foreground_app() -> str | None:
     """Friendly name of the foreground app, or None if idle/locked/unknown."""
+    if sys.platform.startswith("linux"):
+        return _linux_foreground_app()
+    if sys.platform != "win32":
+        return None
     import ctypes
     import ctypes.wintypes as w
 
@@ -135,10 +180,18 @@ def _loop() -> None:
 
 
 def start() -> None:
-    """Start the background sampler once (Windows only)."""
+    """Start the background sampler once (Windows, or Linux X11 with xdotool)."""
+    import os
+    import shutil
+
     global _started
     with _lock:
-        if _started or sys.platform != "win32":
+        if _started:
+            return
+        if sys.platform.startswith("linux"):
+            if not os.environ.get("DISPLAY") or not shutil.which("xdotool"):
+                return
+        elif sys.platform != "win32":
             return
         _started = True
     threading.Thread(target=_loop, name="ultron-app-tracker", daemon=True).start()

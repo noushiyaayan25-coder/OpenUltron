@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -23,6 +25,45 @@ _SECRET = re.compile(
 )
 
 
+def _parse_tesseract_tsv(stdout: str, scale: int) -> list[list[list]]:
+    """Convert Tesseract TSV output into lines of [word, x, y, w, h]."""
+    grouped: dict[tuple[int, int, int], list[list]] = {}
+    for row in (stdout or "").splitlines()[1:]:
+        parts = row.split("\t")
+        if len(parts) < 12 or parts[0] != "5":
+            continue
+        text = parts[11].strip()
+        if not text:
+            continue
+        try:
+            key = (int(parts[2]), int(parts[3]), int(parts[4]))
+            x, y, bw, bh = int(parts[6]), int(parts[7]), int(parts[8]), int(parts[9])
+        except ValueError:
+            continue
+        grouped.setdefault(key, []).append(
+            [text, x / scale, y / scale, bw / scale, bh / scale]
+        )
+    return list(grouped.values())
+
+
+def _ocr_tesseract(path: str, scale: int) -> list[list[list]] | None:
+    if not shutil.which("tesseract"):
+        return None
+    try:
+        r = subprocess.run(
+            ["tesseract", path, "stdout", "--psm", "6", "tsv"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode:
+        return None
+    return _parse_tesseract_tsv(r.stdout or "", scale)
+
+
 def ocr(img: Any, scale: int = 2) -> list[list[list]] | None:
     """Lines of [word, x, y, width, height] in *img* pixels; None if OCR can't run."""
     # small UI text reads better enlarged
@@ -30,6 +71,8 @@ def ocr(img: Any, scale: int = 2) -> list[list[list]] | None:
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "screen.png")
         img.resize((img.width * scale, img.height * scale)).save(path)
+        if sys.platform != "win32":
+            return _ocr_tesseract(path, scale)
         try:
             r = subprocess.run(
                 ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]

@@ -108,7 +108,8 @@ def load_env() -> None:
         "UV_NO_SYNC": "1",
     }.items():
         os.environ.setdefault(k, v)
-    os.environ["PATH"] += os.pathsep + r"C:\Program Files\eSpeak NG"
+    if sys.platform == "win32":
+        os.environ["PATH"] += os.pathsep + r"C:\Program Files\eSpeak NG"
     try:
         for line in KEYS.read_text(encoding="utf-8-sig").splitlines():
             line = line.strip()
@@ -121,14 +122,15 @@ def load_env() -> None:
 
 
 def _port_open(port: int) -> bool:
-    # "localhost" resolves to both ::1 and 127.0.0.1, so this sees a server
-    # bound to either family. Vite (the HUD) binds IPv6 localhost only, so a
-    # 127.0.0.1-only check would wrongly report it down and open a dead URL.
-    try:
-        socket.create_connection(("localhost", port), 0.5).close()
-        return True
-    except OSError:
-        return False
+    # Check both IPv6/resolved localhost and IPv4 127.0.0.1 so servers bound
+    # strictly to either family (e.g. Vite via gui_cmd --host 127.0.0.1) are seen.
+    for host in ("localhost", "127.0.0.1"):
+        try:
+            socket.create_connection((host, port), 0.5).close()
+            return True
+        except OSError:
+            continue
+    return False
 
 
 _CHILDREN: list[subprocess.Popen] = []
@@ -145,13 +147,15 @@ def _is_ultron(port: int) -> bool:
 
 
 def _is_hud(port: int) -> bool:
-    try:
-        return (
-            "<title>Ultron</title>"
-            in httpx.get(f"http://localhost:{port}/", timeout=2).text
-        )
-    except httpx.HTTPError:
-        return False
+    for host in ("localhost", "127.0.0.1"):
+        try:
+            if "<title>Ultron</title>" in httpx.get(
+                f"http://{host}:{port}/", timeout=2
+            ).text:
+                return True
+        except httpx.HTTPError:
+            continue
+    return False
 
 
 def _pick_port(first: int, ours, env: str) -> int:
@@ -188,16 +192,30 @@ def _omniroute_cmd() -> str | None:
     return shutil.which("omniroute")
 
 
+def _venv_python() -> str:
+    cand = (
+        ROOT / ".venv" / "Scripts" / "python.exe"
+        if sys.platform == "win32"
+        else ROOT / ".venv" / "bin" / "python"
+    )
+    return str(cand) if cand.exists() else sys.executable
+
+
 def _spawn(what: str, cmd: list[str], out, cwd: Path) -> subprocess.Popen | None:  # noqa: ANN001
     """Start a hidden background service. A failure is logged and returns None: one
     service that can't start must not stop the others (or the tray) from coming up."""
+    kwargs: dict = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = NOWIN
+    else:
+        kwargs["start_new_session"] = True
     try:
         proc = subprocess.Popen(
             cmd,  # nosemgrep
             cwd=cwd,
             stdout=out,
             stderr=out,
-            creationflags=NOWIN,
+            **kwargs,
         )
     except OSError as e:
         log.error("Could not start %s (%s): %s", what, cmd[0], e)
@@ -221,9 +239,12 @@ def ensure_services() -> list[str]:
         if omni is None:
             log.warning(
                 "OmniRoute isn't installed and no ULTRON_PROVIDER is set, so Ultron "
-                "answers from the local model only. Run 'Start Ultron.cmd --setup' "
+                "answers from the local model only. Run '%s' "
                 "to pick a cloud provider, or install OmniRoute "
-                "(npm install -g omniroute)."
+                "(npm install -g omniroute).",
+                "Start Ultron.cmd --setup"
+                if sys.platform == "win32"
+                else "python3 -m ultron.launcher --setup",
             )
             problems.append("No cloud brain set up: answering from the local model")
             want_omni = False
@@ -247,13 +268,13 @@ def ensure_services() -> list[str]:
     # The server runs straight from Ultron's own Python: `ultron gui` would start it
     # through `uv`, which isn't installed everywhere ("uv is required"), so the HUD
     # alone goes through `ultron gui --no-server`.
+    py = _venv_python()
     server = None
     if not _port_open(port):
         log.info("Starting Ultron server")
         server = _spawn(
             "the Ultron server",
-            [str(ROOT / ".venv" / "Scripts" / "python.exe"), "-m", "ultron.cli"]
-            + ["serve", "--port", str(port)],
+            [py, "-m", "ultron.cli"] + ["serve", "--port", str(port)],
             out,
             ROOT,
         )
@@ -262,7 +283,7 @@ def ensure_services() -> list[str]:
             return problems
     if not _is_hud(HUD_PORT):
         log.info("Starting Ultron HUD")
-        hud_cmd = [str(ROOT / ".venv" / "Scripts" / "python.exe"), "-m", "ultron.cli"]
+        hud_cmd = [py, "-m", "ultron.cli"]
         hud_cmd += ["gui", "--no-browser", "--no-server", "--api-port", str(port)]
         hud_cmd += ["--frontend-port", str(HUD_PORT)]
         if _spawn("the Ultron HUD", hud_cmd, out, ROOT) is None:
@@ -319,7 +340,36 @@ def stop_services() -> None:
             pass
 
 
+def _linux_autostart_file() -> Path:
+    xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    return xdg_cfg / "autostart" / "ultron.desktop"
+
+
 def set_autostart(on: bool) -> None:
+    if sys.platform != "win32":
+        if not sys.platform.startswith("linux"):
+            return
+        entry = _linux_autostart_file()
+        if on:
+            entry.parent.mkdir(parents=True, exist_ok=True)
+            py = _venv_python()
+            entry.write_text(
+                "\n".join(
+                    [
+                        "[Desktop Entry]",
+                        "Type=Application",
+                        "Name=Ultron",
+                        f'Exec="{py}" -m ultron.ultron_desktop',
+                        "Terminal=false",
+                        "X-GNOME-Autostart-enabled=true",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+        else:
+            entry.unlink(missing_ok=True)
+        return
     import winreg
 
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
@@ -336,6 +386,8 @@ def set_autostart(on: bool) -> None:
 
 
 def autostart_on() -> bool:
+    if sys.platform != "win32":
+        return sys.platform.startswith("linux") and _linux_autostart_file().is_file()
     import winreg
 
     try:
@@ -452,6 +504,21 @@ class Mouth:
         return ultron_voice.synth(text, self.s.get("voice") or None)
 
     def _local(self, text: str, gen: int) -> None:
+        if sys.platform != "win32":
+            tts = shutil.which("espeak-ng") or shutil.which("espeak")
+            if not tts:
+                log.warning("Offline TTS unavailable (install espeak-ng)")
+                return
+            proc = subprocess.Popen(
+                [tts, text],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            while gen == self.gen and proc.poll() is None:
+                time.sleep(0.05)
+            if proc.poll() is None:
+                proc.terminate()
+            return
         import comtypes.client
 
         if self._sapi is None:
@@ -477,10 +544,12 @@ class Mouth:
             self.ready.put((gen, text, audio))
 
     def _loop(self) -> None:
-        import comtypes
         import sounddevice as sd
 
-        comtypes.CoInitialize()
+        if sys.platform == "win32":
+            import comtypes
+
+            comtypes.CoInitialize()
         while True:
             gen, text, audio = self.ready.get()
             if gen != self.gen:
@@ -585,40 +654,45 @@ class Brain:
 # -- ears ------------------------------------------------------------------------------------
 
 
+def _input_mics() -> list[tuple[int, str]]:
+    import sounddevice as sd
+
+    try:
+        hostapis = list(sd.query_hostapis())
+        devices = list(sd.query_devices())
+    except Exception:
+        return []
+    mme = next((i for i, h in enumerate(hostapis) if h["name"] == "MME"), None)
+    return [
+        (i, d["name"])
+        for i, d in enumerate(devices)
+        if d["max_input_channels"] > 0 and (mme is None or d["hostapi"] == mme)
+    ]
+
+
 def pick_mic(wanted: str) -> int | None:
     import sounddevice as sd
 
-    mme = next(i for i, h in enumerate(sd.query_hostapis()) if h["name"] == "MME")
-    mics = [
-        (i, d["name"])
-        for i, d in enumerate(sd.query_devices())
-        if d["max_input_channels"] > 0 and d["hostapi"] == mme
-    ]
+    mics = _input_mics()
     if wanted:
         hit = next((i for i, n in mics if wanted.lower() in n.lower()), None)
         if hit is not None:
             return hit
-    default = sd.default.device[0]
-    if (
-        default is not None
-        and default >= 0
-        and not _VIRTUAL.search(sd.query_devices(default)["name"])
-    ):
-        return default
+    try:
+        default = sd.default.device[0]
+        if (
+            default is not None
+            and default >= 0
+            and not _VIRTUAL.search(sd.query_devices(default)["name"])
+        ):
+            return default
+    except Exception:
+        pass
     return next((i for i, n in mics if not _VIRTUAL.search(n)), None)
 
 
 def list_mics() -> list[str]:
-    import sounddevice as sd
-
-    mme = next(i for i, h in enumerate(sd.query_hostapis()) if h["name"] == "MME")
-    return [
-        d["name"]
-        for d in sd.query_devices()
-        if d["max_input_channels"] > 0
-        and d["hostapi"] == mme
-        and not _VIRTUAL.search(d["name"])
-    ]
+    return [n for _, n in _input_mics() if not _VIRTUAL.search(n)]
 
 
 # "Learn my voice" opens the voice setup in the window (recording there, never by ear:
@@ -823,23 +897,54 @@ class Ears:
 
 # -- HUD window + floating widget ------------------------------------------------------------------
 
-EDGE = next(
-    (
-        p
-        for p in (
-            Path(os.environ.get("ProgramFiles(x86)", ""))
-            / "Microsoft/Edge/Application/msedge.exe",
-            Path(os.environ.get("ProgramFiles", ""))
-            / "Microsoft/Edge/Application/msedge.exe",
-        )
-        if p.is_file()
-    ),
-    None,
+EDGE = (
+    next(
+        (
+            p
+            for p in (
+                Path(os.environ.get("ProgramFiles(x86)", ""))
+                / "Microsoft/Edge/Application/msedge.exe",
+                Path(os.environ.get("ProgramFiles", ""))
+                / "Microsoft/Edge/Application/msedge.exe",
+            )
+            if p.is_file()
+        ),
+        None,
+    )
+    if sys.platform == "win32"
+    else next(
+        (
+            Path(exe)
+            for name in (
+                "microsoft-edge",
+                "microsoft-edge-stable",
+                "google-chrome",
+                "google-chrome-stable",
+                "chromium",
+                "chromium-browser",
+                "brave-browser",
+                "brave",
+            )
+            if (exe := shutil.which(name))
+        ),
+        None,
+    )
 )
 
 
 def _hud_window() -> int:
-    """The open HUD app window (Edge, titled just "Ultron"), or 0."""
+    """The open HUD app window (titled just "Ultron"), or 0."""
+    if sys.platform != "win32":
+        if sys.platform.startswith("linux") and os.environ.get("DISPLAY"):
+            try:
+                from ultron.server import desktop_control_linux as _linux
+
+                for win in _linux.list_windows():
+                    if win.title.strip() == "Ultron":
+                        return win.handle
+            except Exception:
+                return 0
+        return 0
     from ctypes import wintypes
 
     user32, found = ctypes.windll.user32, []
@@ -864,6 +969,15 @@ def _focus_hud() -> bool:
     """Bring an existing HUD window to the front, returning True if one was found."""
     hwnd = _hud_window()
     if not hwnd:
+        return False
+    if sys.platform != "win32":
+        if sys.platform.startswith("linux") and os.environ.get("DISPLAY"):
+            try:
+                from ultron.server import desktop_control_linux as _linux
+
+                return _linux.focus(hwnd)
+            except Exception:
+                return False
         return False
     user32 = ctypes.windll.user32
     user32.ShowWindow(hwnd, 9)  # SW_RESTORE
@@ -923,9 +1037,14 @@ def open_hud() -> None:
             if _focus_hud():
                 return
             if EDGE:  # fixed exe paths, arg lists, no shell (semgrep false positive)
+                spawn_kw = (
+                    {"creationflags": NOWIN}
+                    if sys.platform == "win32"
+                    else {"start_new_session": True}
+                )
                 subprocess.Popen(
                     [str(EDGE), f"--app={url}", "--window-size=1280,820"],  # nosemgrep
-                    creationflags=NOWIN,
+                    **spawn_kw,
                 )
             else:
                 webbrowser.open(url)
@@ -950,6 +1069,8 @@ _HUD_RECT: list[int] = []  # where the HUD window was before it floated
 def float_hud(on: bool) -> None:
     """Vision mode while Ultron works on the PC: shrink the HUD window to a small camera
     that stays on top of every app (drag it by its title bar), then put it back."""
+    if sys.platform != "win32":
+        return
     from ctypes import wintypes
 
     user32, hwnd = ctypes.windll.user32, _hud_window()
@@ -1015,7 +1136,8 @@ def widget_label_font(size: int) -> tuple[str, int, str]:
     size is given in pixels instead (a negative size). At 96 DPI the 15 pt
     label is 20 px tall, and it keeps that share of the orb at any scale.
     """
-    return ("Segoe UI", -max(13, round(size * 0.16 * 96 / 72)), "bold")
+    family = "Segoe UI" if sys.platform == "win32" else "DejaVu Sans"
+    return (family, -max(13, round(size * 0.16 * 96 / 72)), "bold")
 
 
 class Widget:
@@ -1040,16 +1162,26 @@ class Widget:
         import tkinter as tk
 
         self.app = app
-        self.SIZE = round(
-            96 * ctypes.windll.user32.GetDpiForSystem() / 96
-        )  # same look at any display scale
+        if sys.platform == "win32":
+            self.SIZE = round(
+                96 * ctypes.windll.user32.GetDpiForSystem() / 96
+            )  # same look at any display scale
+        else:
+            self.SIZE = 96
         self.root = tk.Tk()
         self.root.withdraw()
         self.win = tk.Toplevel(self.root)
         self.win.overrideredirect(True)
-        self.win.attributes(
-            "-topmost", True, "-transparentcolor", self.KEY, "-alpha", 0.4
-        )
+        if sys.platform == "win32":
+            self.win.attributes(
+                "-topmost", True, "-transparentcolor", self.KEY, "-alpha", 0.4
+            )
+        else:
+            self.win.attributes("-topmost", True)
+            try:
+                self.win.attributes("-alpha", 0.85)
+            except tk.TclError:
+                pass
         self.win.configure(bg=self.KEY)
         self.LABEL_H = round(self.SIZE * 0.3)
         self.canvas = tk.Canvas(
@@ -1074,8 +1206,11 @@ class Widget:
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         x, y = app.s.get("widget_pos") or (sw - self.SIZE - 24, sh - self.SIZE - 90)
         # keep it on screen, counting every monitor (the virtual desktop)
-        m = ctypes.windll.user32.GetSystemMetrics
-        vx, vy, vw, vh = m(76), m(77), m(78), m(79)
+        if sys.platform == "win32":
+            m = ctypes.windll.user32.GetSystemMetrics
+            vx, vy, vw, vh = m(76), m(77), m(78), m(79)
+        else:
+            vx, vy, vw, vh = 0, 0, sw, sh
         x, y = (
             min(max(vx, x), vx + vw - self.SIZE),
             min(max(vy, y), vy + vh - self.SIZE),
@@ -1125,7 +1260,10 @@ class Widget:
         w, h = round(pilot_pill.W * self.pill_k), round(pilot_pill.H * self.pill_k)
         self.pill = tk.Toplevel(self.root)
         self.pill.overrideredirect(True)
-        self.pill.attributes("-topmost", True, "-transparentcolor", self.KEY)
+        if sys.platform == "win32":
+            self.pill.attributes("-topmost", True, "-transparentcolor", self.KEY)
+        else:
+            self.pill.attributes("-topmost", True)
         self.pill.configure(bg=self.KEY)
         self.pill_label = tk.Label(self.pill, bg=self.KEY, bd=0, highlightthickness=0)
         self.pill_label.pack()
@@ -1134,10 +1272,11 @@ class Widget:
         self.pill_shown = False
         self.pill_last: tuple = ()
         self.pill.update_idletasks()
-        user32 = ctypes.windll.user32
-        hwnd = user32.GetParent(self.pill.winfo_id())
-        ex = user32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE: layered, click-through
-        user32.SetWindowLongW(hwnd, -20, ex | 0x80000 | 0x20)
+        if sys.platform == "win32":
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetParent(self.pill.winfo_id())
+            ex = user32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE: layered, click-through
+            user32.SetWindowLongW(hwnd, -20, ex | 0x80000 | 0x20)
 
     def _pill_frame(self) -> None:
         from PIL import ImageTk
@@ -1475,8 +1614,31 @@ def watchdog() -> None:
         time.sleep(3)
 
 
+_INSTANCE_LOCK = None
+
+
+def _acquire_single_instance() -> bool:
+    """Return True if this is the only running ultron_desktop instance."""
+    global _INSTANCE_LOCK
+    if sys.platform == "win32":
+        ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\UltronDesktop")
+        return ctypes.windll.kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+    import fcntl
+
+    lock_path = HOME_DIR / "desktop.lock"
+    HOME_DIR.mkdir(parents=True, exist_ok=True)
+    fh = open(lock_path, "a+b")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fh.close()
+        return False
+    _INSTANCE_LOCK = fh  # keep open for process lifetime
+    return True
+
+
 def main() -> None:
-    HOME_DIR.mkdir(exist_ok=True)
+    HOME_DIR.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(
         filename=HOME_DIR / "desktop.log",
         level=logging.INFO,
@@ -1487,16 +1649,16 @@ def main() -> None:
         watchdog()
         return
     # One copy only (a second one would answer every question twice).
-    ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\UltronDesktop")
-    if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+    if not _acquire_single_instance():
         if "--open" in sys.argv:  # already running: the shortcut just opens the window
             open_hud()
             time.sleep(3)
         return
-    try:  # draw the orb at real pixels (sharp) instead of letting Windows stretch it
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
-    except Exception:
-        pass
+    if sys.platform == "win32":
+        try:  # draw the orb at real pixels (sharp) instead of letting Windows stretch it
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            pass
     load_env()
     open_hud()  # always show the window with the orb, also after a restart
     try:

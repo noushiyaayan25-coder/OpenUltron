@@ -176,6 +176,25 @@ _PROTECTED = {
     "llama-server",
     "ultron",
     "msmpeng",
+    # Linux system / session / runtime processes
+    "systemd",
+    "init",
+    "kthreadd",
+    "gnome-shell",
+    "kwin_x11",
+    "kwin_wayland",
+    "xorg",
+    "xwayland",
+    "dbus-daemon",
+    "pipewire",
+    "wireplumber",
+    "pulseaudio",
+    "sshd",
+    "bash",
+    "zsh",
+    "sh",
+    "python3",
+    "openjarvis",
 }
 
 _ALIASES = {
@@ -398,6 +417,8 @@ def _iter_old_regular_files(
             path = Path(root) / name
             try:
                 info = os.lstat(path)
+                if os.name != "nt" and info.st_uid != os.getuid():
+                    continue
                 if stat.S_ISREG(info.st_mode) and info.st_mtime < older_than:
                     yield path, info
             except OSError:
@@ -442,7 +463,99 @@ _RUN_KEYS = [
 _APPROVED = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 
 
+def _linux_autostart_dirs() -> tuple[Path, list[Path]]:
+    xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    user_dir = xdg_cfg / "autostart"
+    return user_dir, [user_dir, Path("/etc/xdg/autostart")]
+
+
+def _parse_autostart_enabled(path: Path) -> tuple[str, bool]:
+    name = path.stem
+    hidden = False
+    gnome_enabled: bool | None = None
+    try:
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if line.startswith("Name="):
+                name = line.split("=", 1)[1].strip() or name
+            elif line.startswith("Hidden="):
+                hidden = line.split("=", 1)[1].strip().lower() == "true"
+            elif line.startswith("X-GNOME-Autostart-enabled="):
+                gnome_enabled = line.split("=", 1)[1].strip().lower() != "false"
+    except OSError:
+        pass
+    enabled = not hidden and (True if gnome_enabled is None else gnome_enabled)
+    return name, enabled
+
+
+def _set_linux_startup(name: str, enabled: bool) -> bool:
+    user_dir, dirs = _linux_autostart_dirs()
+    target = name.lower()
+    src: Path | None = None
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for entry in sorted(d.glob("*.desktop")):
+            entry_name, _ = _parse_autostart_enabled(entry)
+            if entry_name.lower() == target or entry.stem.lower() == target:
+                src = entry
+                break
+        if src is not None:
+            break
+    if src is None:
+        return False
+    user_dir.mkdir(parents=True, exist_ok=True)
+    dest = user_dir / src.name
+    text = src.read_text(encoding="utf-8", errors="replace")
+    lines = text.splitlines()
+    out: list[str] = []
+    saw_hidden = False
+    saw_gnome = False
+    in_entry = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_entry:
+                if not saw_hidden:
+                    out.append(f"Hidden={'false' if enabled else 'true'}")
+                if not saw_gnome:
+                    out.append(
+                        f"X-GNOME-Autostart-enabled={'true' if enabled else 'false'}"
+                    )
+            in_entry = stripped == "[Desktop Entry]"
+            out.append(line)
+            continue
+        if in_entry and stripped.startswith("Hidden="):
+            out.append(f"Hidden={'false' if enabled else 'true'}")
+            saw_hidden = True
+        elif in_entry and stripped.startswith("X-GNOME-Autostart-enabled="):
+            out.append(f"X-GNOME-Autostart-enabled={'true' if enabled else 'false'}")
+            saw_gnome = True
+        else:
+            out.append(line)
+    if in_entry:
+        if not saw_hidden:
+            out.append(f"Hidden={'false' if enabled else 'true'}")
+        if not saw_gnome:
+            out.append(f"X-GNOME-Autostart-enabled={'true' if enabled else 'false'}")
+    dest.write_text("\n".join(out) + "\n", encoding="utf-8")
+    return True
+
+
 def _startup_entries() -> list[dict[str, Any]]:
+    if _LINUX:
+        user_dir, dirs = _linux_autostart_dirs()
+        seen: dict[str, dict[str, Any]] = {}
+        for d in dirs:
+            if not d.is_dir():
+                continue
+            scope = "user" if d == user_dir else "system"
+            for entry in sorted(d.glob("*.desktop")):
+                if entry.name in seen:
+                    continue
+                name, enabled = _parse_autostart_enabled(entry)
+                seen[entry.name] = {"name": name, "enabled": enabled, "scope": scope}
+        return list(seen.values())
     if sys.platform != "win32":
         return []
     import winreg
@@ -636,11 +749,19 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         )
         if hit is None:
             return f"No startup app matches {target}."
-        if hit["scope"] == "HKLM":
-            return f"{hit['name']} is set for all users; changing it needs administrator rights, so use Task Manager > Startup apps."
+        if hit["scope"] in ("HKLM", "system"):
+            return (
+                f"{hit['name']} is set for all users; changing it needs administrator rights, "
+                + (
+                    "so use Task Manager > Startup apps."
+                    if sys.platform == "win32"
+                    else "so edit /etc/xdg/autostart or your desktop session settings."
+                )
+            )
         verb = "enable" if enable else "disable"
         return {
-            "confirm": f"I'm about to {verb} {hit['name']} starting with Windows. Say yes to confirm, or cancel.",
+            "confirm": f"I'm about to {verb} {hit['name']} starting with "
+            f"{'Windows' if sys.platform == 'win32' else 'your session'}. Say yes to confirm, or cancel.",
             "action": "set_startup",
             "args": {"name": hit["name"], "enabled": enable},
         }
@@ -682,6 +803,10 @@ def execute(action: str, args: dict[str, Any]) -> str:
         return f"Done. Deleted {deleted} temp files and freed about {freed / 2**20:.0f} MB. Files in use were skipped."
 
     if action == "set_startup":
+        if _LINUX:
+            if not _set_linux_startup(args["name"], bool(args["enabled"])):
+                return f"No startup app matches {args['name']}."
+            return f"{args['name']} will {'now' if args['enabled'] else 'no longer'} start at login."
         import winreg
 
         flag = (b"\x02" if args["enabled"] else b"\x03") + b"\x00" * 11

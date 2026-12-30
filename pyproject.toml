@@ -179,10 +179,15 @@ browser = [
 ultron-desktop = [
     "pystray>=0.19",
     "pillow>=10.0",
-    "openwakeword>=0.6",
+    # openwakeword 0.6.0 pulls tflite-runtime on Linux, which only publishes
+    # cp311 wheels (breaking Ubuntu 24.04's Python 3.12+) and isn't imported yet.
+    "openwakeword>=0.6; sys_platform != 'linux' or python_version < '3.12'",
     "edge-tts>=7.0",
+    "scipy>=1.10",
     "icalendar>=6.0",
     "recurring-ical-events>=3.0",
+    "python-xlib>=0.33; sys_platform == 'linux'",
+    "mss>=9.0; sys_platform == 'linux'",
 ]
 media =["openai>=1.30"]
 mining-pearl-vllm = ["docker>=7.0", "httpx>=0.27"]

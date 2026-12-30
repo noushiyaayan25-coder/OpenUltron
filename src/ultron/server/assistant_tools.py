@@ -25,6 +25,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import webbrowser
@@ -441,10 +442,23 @@ def calendar_events(day: str | None = "today", days: int = 1) -> list[dict[str, 
 # -- screen ------------------------------------------------------------------------
 
 
-def read_screen(question: str) -> str:
-    from PIL import ImageGrab
+def _grab_screen_image():
+    """Capture the primary screen as a PIL Image across Windows/Linux."""
+    from PIL import Image, ImageGrab
 
-    img = ImageGrab.grab()
+    try:
+        return ImageGrab.grab()
+    except Exception:
+        if not sys.platform.startswith("linux"):
+            raise
+    from ultron.server import desktop_control_linux as _linux
+
+    shot = _linux.capture_window()
+    return Image.open(io.BytesIO(shot["bytes"]))
+
+
+def read_screen(question: str) -> str:
+    img = _grab_screen_image()
     # ponytail: 896 px reads ~5 s warm on a GTX 1650 (1280 px: ~9 s); first use adds model load time.
     img.thumbnail((896, 896))
     buf = io.BytesIO()
@@ -488,9 +502,90 @@ _VK = {
 
 
 def _tap(vk: int, times: int = 1) -> None:
+    if sys.platform != "win32":
+        return
     for _ in range(times):
         ctypes.windll.user32.keybd_event(vk, 0, 0, 0)
         ctypes.windll.user32.keybd_event(vk, 0, 2, 0)
+
+
+def _linux_media_control(action: str, level: int | None = None) -> str:
+    """Control Linux audio/media via wpctl/pactl/amixer/playerctl/xdotool."""
+    if action == "set_volume":
+        lvl = max(0, min(int(level or 0), 100))
+        for cmd in (
+            ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{lvl}%"]
+            if shutil.which("wpctl")
+            else None,
+            ["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{lvl}%"]
+            if shutil.which("pactl")
+            else None,
+            ["amixer", "sset", "Master", f"{lvl}%"]
+            if shutil.which("amixer")
+            else None,
+        ):
+            if cmd and subprocess.run(cmd, capture_output=True, timeout=5).returncode == 0:
+                return f"Volume set to {lvl}%."
+        return "Volume control unavailable (install pipewire/wireplumber, pulseaudio-utils, or alsa-utils)."
+    if action in ("volume_up", "volume_down"):
+        sign = "+" if action == "volume_up" else "-"
+        pct = f"10%{sign}" if shutil.which("wpctl") else f"{sign}10%"
+        for cmd in (
+            ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", pct]
+            if shutil.which("wpctl")
+            else None,
+            ["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{sign}10%"]
+            if shutil.which("pactl")
+            else None,
+            ["amixer", "sset", "Master", f"10%{sign}"]
+            if shutil.which("amixer")
+            else None,
+        ):
+            if cmd and subprocess.run(cmd, capture_output=True, timeout=5).returncode == 0:
+                return f"Volume {'up' if action == 'volume_up' else 'down'} 10%."
+        return "Volume control unavailable."
+    if action == "mute":
+        for cmd in (
+            ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]
+            if shutil.which("wpctl")
+            else None,
+            ["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"]
+            if shutil.which("pactl")
+            else None,
+            ["amixer", "sset", "Master", "toggle"]
+            if shutil.which("amixer")
+            else None,
+        ):
+            if cmd and subprocess.run(cmd, capture_output=True, timeout=5).returncode == 0:
+                return "Done: mute toggled."
+        return "Mute control unavailable."
+    player_map = {
+        "play_pause": "play-pause",
+        "next": "next",
+        "previous": "previous",
+        "stop": "stop",
+    }
+    if action in player_map:
+        if shutil.which("playerctl"):
+            r = subprocess.run(
+                ["playerctl", player_map[action]], capture_output=True, timeout=5
+            )
+            if r.returncode == 0:
+                return f"Done: {action.replace('_', ' ')}."
+        xkey = {
+            "play_pause": "XF86AudioPlay",
+            "next": "XF86AudioNext",
+            "previous": "XF86AudioPrev",
+            "stop": "XF86AudioStop",
+        }[action]
+        if os.environ.get("DISPLAY") and shutil.which("xdotool"):
+            r = subprocess.run(
+                ["xdotool", "key", xkey], capture_output=True, timeout=5
+            )
+            if r.returncode == 0:
+                return f"Done: {action.replace('_', ' ')}."
+        return "Media control unavailable (install playerctl or use an X11 session with xdotool)."
+    return f"Unknown media action {action}."
 
 
 # -- files ---------------------------------------------------------------------------
@@ -538,6 +633,11 @@ _RISKY_EXT = {
     ".app",
     ".command",
     ".terminal",
+    # Linux scripts / launchers / packaged binaries.
+    ".sh",
+    ".desktop",
+    ".appimage",
+    ".run",
 }
 _LAST_FILES: list[Path] = []
 
@@ -594,6 +694,25 @@ def _show(p: Path) -> str:
 
 
 def _clipboard() -> str:
+    if sys.platform != "win32":
+        cmds: list[list[str]] = []
+        if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
+            cmds.append(["wl-paste", "--no-newline"])
+        if os.environ.get("DISPLAY"):
+            if shutil.which("xclip"):
+                cmds.append(["xclip", "-o", "-selection", "clipboard"])
+            if shutil.which("xsel"):
+                cmds.append(["xsel", "-ob"])
+        for cmd in cmds:
+            try:
+                r = subprocess.run(
+                    cmd, capture_output=True, text=True, encoding="utf-8", timeout=5
+                )
+                if r.returncode == 0:
+                    return (r.stdout or "").strip()
+            except (OSError, subprocess.SubprocessError):
+                continue
+        return ""
     r = subprocess.run(
         [
             "powershell",
@@ -756,6 +875,8 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
 
     if name == "media_control":
         action = str(args.get("action", "")).lower().replace(" ", "_").replace("-", "_")
+        if sys.platform != "win32":
+            return _linux_media_control(action, args.get("level"))
         if action == "set_volume":
             level = max(0, min(int(args.get("level") or 0), 100))
             _tap(_VK["volume_down"], 50)  # to 0, then up in 2% steps
@@ -771,6 +892,20 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
 
     if name == "set_brightness":
         level = max(0, min(int(args.get("level") or 0), 100))
+        if sys.platform != "win32":
+            if shutil.which("brightnessctl"):
+                r = subprocess.run(
+                    ["brightnessctl", "set", f"{level}%"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                return (
+                    f"Brightness set to {level}%."
+                    if r.returncode == 0
+                    else "This screen doesn't allow brightness control."
+                )
+            return "Brightness control unavailable on Linux (install brightnessctl)."
         r = subprocess.run(
             [
                 "powershell",
@@ -852,6 +987,19 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         return _untrusted("the clipboard", text or "(the clipboard has no text)")
 
     if name == "lock_pc":
+        if sys.platform != "win32":
+            for cmd in (
+                ["loginctl", "lock-session"] if shutil.which("loginctl") else None,
+                ["xdg-screensaver", "lock"]
+                if shutil.which("xdg-screensaver")
+                else None,
+                ["gnome-screensaver-command", "-l"]
+                if shutil.which("gnome-screensaver-command")
+                else None,
+            ):
+                if cmd and subprocess.run(cmd, capture_output=True, timeout=5).returncode == 0:
+                    return "PC locked."
+            return "Screen lock unavailable on this Linux session."
         ctypes.windll.user32.LockWorkStation()
         return "PC locked."
 
@@ -886,6 +1034,20 @@ def execute(action: str, args: dict[str, Any]) -> str:
         shutil.move(str(src), str(dest))
         return f"Moved {src.name} to {args['to']}."
     if action == "power":
+        if sys.platform != "win32":
+            if not shutil.which("systemctl"):
+                return "Power control unavailable (systemctl not found)."
+            cmd = {
+                "sleep": ["systemctl", "suspend"],
+                "restart": ["systemctl", "reboot"],
+                "shut down": ["systemctl", "poweroff"],
+            }[args["action"]]
+            subprocess.Popen(cmd, start_new_session=True)
+            return (
+                f"Okay, {args['action']} now."
+                if args["action"] != "sleep"
+                else "Going to sleep."
+            )
         cmd = {
             "sleep": ["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"],
             "restart": ["shutdown", "/r", "/t", "5"],

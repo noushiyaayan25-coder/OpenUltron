@@ -17,6 +17,8 @@ from __future__ import annotations
 import os
 import queue
 import re
+import shutil
+import sys
 import threading
 from pathlib import Path
 from typing import Any, Callable
@@ -28,7 +30,22 @@ PROFILE_DIR = get_config_dir() / "ultron-edge-profile"
 
 
 def _browser_binary() -> dict[str, str]:
-    """Edge if installed, else Brave (same engine). Ultron keeps its own profile."""
+    """Edge if installed, else Brave/Chrome/Chromium (Playwright fallback on Linux)."""
+    if sys.platform != "win32":
+        for name in (
+            "microsoft-edge",
+            "microsoft-edge-stable",
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+            "brave-browser",
+            "brave",
+        ):
+            if exe := shutil.which(name):
+                return {"executable_path": exe}
+        # Empty dict lets Playwright use its own bundled Chromium if installed.
+        return {}
     roots = [
         root
         for key in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA")
@@ -229,7 +246,31 @@ def _w() -> _Worker:
 
 
 def _ultron_edge_hwnd() -> int | None:
-    """Top-level window of the Ultron Edge (the msedge process using PROFILE_DIR)."""
+    """Top-level window of the Ultron browser (Edge/Brave/Chrome/Chromium)."""
+    if sys.platform != "win32":
+        if not sys.platform.startswith("linux"):
+            return None
+        import psutil
+
+        profile = str(PROFILE_DIR).lower()
+        pids: set[int] = set()
+        for p in psutil.process_iter(["name", "cmdline"]):
+            try:
+                if profile in " ".join(p.info["cmdline"] or []).lower():
+                    pids.add(p.pid)
+            except psutil.Error:
+                pass
+        if not pids:
+            return None
+        try:
+            from ultron.server import desktop_control_linux as _linux
+
+            for win in _linux.list_windows():
+                if win.pid in pids:
+                    return win.handle
+        except Exception:
+            return None
+        return None
     import ctypes
     import ctypes.wintypes as w
 
@@ -281,6 +322,8 @@ def _confirm_f12_prompt() -> None:
     with real clicks: tick "Remember my decision" (so it never asks again in
     the Ultron profile) and click "Open DevTools". Only this exact prompt.
     """
+    if sys.platform != "win32":
+        return
     import time
 
     import uiautomation as auto

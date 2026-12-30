@@ -2768,7 +2768,11 @@ def _tailnet_address() -> str | None:
     import shutil
     import subprocess
 
-    exe = shutil.which("tailscale") or r"C:\Program Files\Tailscale\tailscale.exe"
+    exe = shutil.which("tailscale") or (
+        r"C:\Program Files\Tailscale\tailscale.exe" if sys.platform == "win32" else None
+    )
+    if not exe:
+        return None
     try:
         out = subprocess.run(
             [exe, "status", "--json"], capture_output=True, text=True, timeout=5

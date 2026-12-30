@@ -37,6 +37,7 @@ def test_asks_for_secret():
 def test_ocr_scales_boxes_back_and_survives_failure(monkeypatch):
     from PIL import Image
 
+    monkeypatch.setattr(screen_text.sys, "platform", "win32")
     out = "noise\n" + json.dumps([["Hi", 20, 40, 10, 8]]) + "\n"
     out += json.dumps(["Yo", 2, 4, 6, 8])
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: NS(stdout=out, returncode=0))
@@ -53,6 +54,23 @@ def test_ocr_scales_boxes_back_and_survives_failure(monkeypatch):
     assert screen_text.ocr(img) is None
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: NS(stdout="", returncode=1))
     assert screen_text.ocr(img) is None
+
+
+def test_ocr_linux_tesseract_tsv_and_missing_binary(monkeypatch):
+    from PIL import Image
+
+    tsv = (
+        "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+        "4\t1\t1\t1\t1\t0\t0\t0\t100\t40\t-1\t\n"
+        "5\t1\t1\t1\t1\t1\t20\t40\t10\t8\t95\tSave\n"
+        "5\t1\t1\t1\t1\t2\t34\t40\t12\t8\t95\tAs\n"
+    )
+    assert screen_text._parse_tesseract_tsv(tsv, 2) == [
+        [["Save", 10.0, 20.0, 5.0, 4.0], ["As", 17.0, 20.0, 6.0, 4.0]]
+    ]
+    monkeypatch.setattr(screen_text.sys, "platform", "linux")
+    monkeypatch.setattr(screen_text.shutil, "which", lambda _cmd: None)
+    assert screen_text.ocr(Image.new("RGB", (100, 50))) is None
 
 
 class Screen:
