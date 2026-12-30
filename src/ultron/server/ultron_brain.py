@@ -1346,7 +1346,21 @@ def _forget_voice() -> str:
 
 def _pilot(on: bool) -> str:
     if on and not desktop_control_enabled():
-        return "Pilot mode needs desktop control, which is off or not on Windows here."
+        if _env_disabled("ULTRON_DISABLE_DESKTOP_CONTROL"):
+            return (
+                "Pilot mode needs desktop control, which is disabled by "
+                "ULTRON_DISABLE_DESKTOP_CONTROL."
+            )
+        from ultron.server import linux_desktop_caps
+
+        reason = linux_desktop_caps.unsupported_reason()
+        if reason:
+            return f"Pilot mode is unavailable here. {reason}"
+        return (
+            "Pilot mode's Linux X11 desktop backend is not wired up yet. "
+            "X11 session capabilities were detected, so it remains disabled "
+            "until the X11 backend is added."
+        )
     from ultron.server import pilot_mode
 
     return pilot_mode.set_on(on)

@@ -337,6 +337,13 @@ def check_provider(*, force_refresh: bool = False) -> dict[str, Any]:
     return info
 
 
+def desktop_capabilities() -> dict[str, Any]:
+    """Return honest OS/session/backend capability diagnostics for Pilot Mode."""
+    from ultron.server import linux_desktop_caps
+
+    return linux_desktop_caps.probe_capabilities()
+
+
 def status(*, refresh: bool = False) -> dict[str, Any]:
     """Return Pilot Mode state + verified provider diagnostics (never exposes secrets)."""
     is_on = active()
@@ -388,6 +395,7 @@ def status(*, refresh: bool = False) -> dict[str, Any]:
         "last_error_kind": STATE["last_error_kind"],
         "last_error_hint": STATE["last_error_hint"],
         "provider": provider,
+        "desktop": desktop_capabilities(),
     }
 
 
