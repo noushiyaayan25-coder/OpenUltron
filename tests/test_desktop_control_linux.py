@@ -272,14 +272,21 @@ def test_capture_window_scrot_import_mss_and_missing(monkeypatch):
     _setup_x11(monkeypatch, tools=("xdotool",))
     monkeypatch.setattr(dcl.caps, "_default_has_module", lambda m: m == "mss")
     fake_shot = types.SimpleNamespace(rgb=b"\x00", size=(10, 10))
-    fake_sct = types.SimpleNamespace(
-        monitors=[{"left": 0, "top": 0, "width": 10, "height": 10}],
-        grab=lambda _m: fake_shot,
-        __enter__=lambda self: self,
-        __exit__=lambda *_a: None,
-    )
+
+    class _FakeSct:
+        monitors = [{"left": 0, "top": 0, "width": 10, "height": 10}]
+
+        def grab(self, _m):
+            return fake_shot
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return None
+
     fake_mss_tools = types.SimpleNamespace(to_png=lambda _rgb, _size: png)
-    fake_mss = types.SimpleNamespace(mss=lambda: fake_sct, tools=fake_mss_tools)
+    fake_mss = types.SimpleNamespace(mss=_FakeSct, tools=fake_mss_tools)
     monkeypatch.setitem(sys.modules, "mss", fake_mss)
     monkeypatch.setitem(sys.modules, "mss.tools", fake_mss_tools)
     shot_mss = dcl.capture_window()
@@ -496,7 +503,189 @@ def test_desktop_control_dispatches_to_linux_and_syncs_glide_halt(monkeypatch):
     dc._sync_linux()
 
 
-# -- 8. Live VM X11 smoke test (virtual display only) ------------------------------
+def test_window_active_alias_and_fallback_when_ultron_focused(monkeypatch):
+    _setup_x11(monkeypatch)
+    fallback_win = dcl.WindowInfo(handle=77, title="Firefox", x=0, y=0, w=800, h=600)
+    monkeypatch.setattr(dcl, "active_window", lambda: None)
+    monkeypatch.setattr(dcl, "list_windows", lambda: [fallback_win])
+    assert dcl._window("") == fallback_win
+    assert dcl._window("active") == fallback_win
+    assert dcl._window("current") == fallback_win
+
+
+def test_desktop_drag_asks_confirmation_for_trash_and_revalidates(monkeypatch):
+    _setup_x11(monkeypatch)
+    win = dcl.WindowInfo(handle=10, title="Files", x=0, y=0, w=800, h=600)
+    monkeypatch.setattr(dcl, "_window", lambda _app="": win)
+    monkeypatch.setattr(
+        dcl,
+        "_spot",
+        lambda _w, target, _nth=None: (
+            (10, 20, "Report.pdf") if target == "Report.pdf" else (500, 500, "Trash")
+        ),
+    )
+    res = dcl.run(
+        "desktop_drag",
+        {"source": "Report.pdf", "target": "Trash"},
+        "drag report to trash",
+    )
+    assert isinstance(res, dict) and "confirm" in res
+    assert res["action"] == "drag"
+    assert res["args"]["seen"] == ["Report.pdf", "Trash"]
+
+    # If target text changed before confirmation, execute aborts safely.
+    monkeypatch.setattr(
+        dcl,
+        "_spot",
+        lambda _w, target, _nth=None: (
+            (10, 20, "Report.pdf") if target == "Report.pdf" else (500, 500, "Archive")
+        ),
+    )
+    assert dcl.execute("drag", res["args"]) == dcl._CHANGED
+
+
+def test_glide_typing_sets_cursor_state(monkeypatch):
+    _setup_x11(monkeypatch)
+    dcl.GLIDE = True
+    monkeypatch.setattr(dcl, "_run_cmd", lambda _cmd, timeout=10.0: _proc(""))
+    dcl.type_text("hello")
+    assert dcl.CURSOR["state"] == "typing"
+    assert dcl.CURSOR["typed"] == "hello"
+
+
+# -- 8. Linux Pilot Mode, Brain, and PC Control integration -------------------------
+
+
+def test_brain_enables_pilot_on_linux_x11_and_refuses_wayland(monkeypatch):
+    pytest.importorskip("httpx")
+    from ultron.server import linux_desktop_caps, pilot_mode, ultron_brain
+
+    monkeypatch.delenv("ULTRON_DISABLE_DESKTOP_CONTROL", raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    monkeypatch.setattr(linux_desktop_caps, "is_linux_x11_ready", lambda: True)
+    assert ultron_brain.desktop_control_enabled() is True
+    assert "ultron.server.desktop_control" in {
+        m.__name__ for m in ultron_brain._modules()
+    }
+    pilot_mode.set_on(False)
+    msg = ultron_brain._pilot(True)
+    assert msg.startswith("Pilot mode on.")
+    assert pilot_mode.STATE["on"] is True
+    pilot_mode.set_on(False)
+
+    monkeypatch.setattr(linux_desktop_caps, "is_linux_x11_ready", lambda: False)
+    monkeypatch.setattr(
+        linux_desktop_caps,
+        "unsupported_reason",
+        lambda: "Wayland session detected; switch to X11.",
+    )
+    assert ultron_brain.desktop_control_enabled() is False
+    denied = ultron_brain._pilot(True)
+    assert "Wayland" in denied
+    assert pilot_mode.STATE["on"] is False
+
+
+def test_pilot_mode_linux_cursor_fail_classification_and_stop(monkeypatch):
+    pytest.importorskip("httpx")
+    from ultron import pilot_cursor
+    from ultron.server import desktop_control as dc
+    from ultron.server import pilot_mode as pm
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("DISPLAY", ":99")
+    monkeypatch.setattr(dc, "cursor_pos", lambda: (120, 240))
+    monkeypatch.setattr(pm, "_x11_esc_ready", lambda: False)
+
+    assert pm._cursor_pos() == (120, 240)
+    assert pm._is_failure_result("X11 wouldn't let me focus Firefox.") is True
+    assert pm._is_failure_result("Wayland session detected; unsupported.") is True
+    assert pm._is_failure_result("Clicked “Save” in Editor.") is False
+
+    # Mouse movement on Linux X11 stops the run cleanly
+    stop = pm._Stop()
+    stop.mark()
+    assert stop.cursor == (120, 240)
+    monkeypatch.setattr(dc, "cursor_pos", lambda: (300, 240))
+    assert stop.moved() is True
+    assert "moved the mouse" in stop.why
+    stop.close()
+
+    # pilot_cursor.start() is a safe no-op on Linux (no ctypes.windll crash)
+    pilot_cursor.start()
+
+    # pilot_mode.run executes on Linux without Windows ctypes crashes
+    class _StubStop:
+        why = ""
+        quiet_until = 0.0
+
+        def mark(self):
+            return None
+
+        def moved(self):
+            return False
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(pm, "_Stop", _StubStop)
+    monkeypatch.setattr(
+        pm, "_stream", lambda _msgs, stop=None: iter(['done "All good."'])
+    )
+    out = list(
+        pm.run(
+            "linux-pilot-test",
+            "check window",
+            lambda _c, _n, _a, _s="": 'UNTRUSTED: {"window": "Editor", "elements": []}',
+        )
+    )
+    assert out == ["All good."]
+    assert pm.STATE["phase"] == "completed"
+
+
+def test_pc_control_linux_open_app_desktop_entries_and_system_status(
+    monkeypatch, tmp_path
+):
+    pytest.importorskip("psutil")
+    from ultron.server import pc_control
+
+    monkeypatch.setattr(pc_control, "_LINUX", True)
+    monkeypatch.setattr(pc_control, "_MAC", False)
+    monkeypatch.setattr(pc_control, "_running", lambda _app: None)
+
+    launched = []
+    monkeypatch.setattr(pc_control, "_launch_linux_command", launched.append)
+    monkeypatch.setattr(
+        pc_control.shutil,
+        "which",
+        lambda cmd: "/usr/bin/gnome-calculator" if cmd == "gnome-calculator" else None,
+    )
+    assert (
+        pc_control.run("open_app", {"name": "Calculator"}, "open calculator")
+        == "Opened Calculator."
+    )
+    assert launched == [["/usr/bin/gnome-calculator"]]
+
+    # .desktop entry discovery and Exec launch fallback (without gtk-launch)
+    launched.clear()
+    monkeypatch.setattr(pc_control.shutil, "which", lambda _cmd: None)
+    desktop_file = tmp_path / "org.example.Notes.desktop"
+    desktop_file.write_text(
+        "[Desktop Entry]\nType=Application\nName=Notes App\nExec=notes-bin --flag %U\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(pc_control, "_linux_desktop_dirs", lambda: [tmp_path])
+    opened = pc_control.run("open_app", {"name": "Notes"}, "open notes")
+    assert opened == "Opened Notes App."
+    assert launched == [["notes-bin", "--flag"]]
+
+    # system_status and startup_apps do not fail on Linux
+    status = pc_control.run("system_status", {}, "")
+    assert "ram_used_pct" in status and "disk_c_free_gb" in status
+    assert pc_control.run("startup_apps", {}, "") == {"startup_apps": []}
+
+
+# -- 9. Live VM X11 smoke test (virtual display only) ------------------------------
 
 
 def test_live_vm_x11_smoke():

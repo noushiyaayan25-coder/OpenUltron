@@ -12,6 +12,15 @@ export interface PilotProviderStatus {
   latency_ms?: number;
 }
 
+export interface PilotDesktopCaps {
+  session_type?: string;
+  desktop_backend?: string;
+  supported?: boolean;
+  partial?: boolean;
+  summary?: string;
+  hint?: string;
+}
+
 export interface PilotStatusPayload {
   on?: boolean;
   running?: boolean;
@@ -24,6 +33,7 @@ export interface PilotStatusPayload {
   last_error_kind?: string;
   last_error_hint?: string;
   provider?: PilotProviderStatus | null;
+  desktop?: PilotDesktopCaps | null;
 }
 
 export interface PilotEventsPayload {
@@ -73,18 +83,25 @@ export function applyPilotStatus(
   const providerConnected =
     typeof provider?.connected === 'boolean' ? provider.connected : prev.providerConnected;
   const providerFailed = provider ? !provider.connected : providerConnected === false;
+  const desktopUnsupported =
+    d.desktop && d.desktop.supported === false ? d.desktop : undefined;
 
   const error =
     d.last_error ||
     (provider && !provider.connected && provider.message ? provider.message : '') ||
+    (desktopUnsupported?.summary ? desktopUnsupported.summary : '') ||
     (providerFailed && !d.last_error ? prev.error : '');
   const errorKind =
     d.last_error_kind ||
     (provider && !provider.connected ? provider.state || '' : '') ||
+    (desktopUnsupported
+      ? `desktop_${desktopUnsupported.session_type || 'unsupported'}`
+      : '') ||
     (providerFailed && !d.last_error_kind ? prev.errorKind : '');
   const errorHint =
     d.last_error_hint ||
     (provider && !provider.connected ? provider.hint || '' : '') ||
+    (desktopUnsupported?.hint ? desktopUnsupported.hint : '') ||
     (providerFailed && !d.last_error_hint ? prev.errorHint : '');
 
   return {

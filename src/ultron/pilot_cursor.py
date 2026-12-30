@@ -13,13 +13,9 @@ import collections
 import ctypes
 import ctypes.wintypes as w
 import logging
+import sys
 import threading
 import time
-
-import numpy as np
-from PIL import Image
-
-from ultron import cursor_render as cr
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +52,8 @@ class _Blend(ctypes.Structure):
 
 def start() -> None:
     """Start the overlay thread once; it shows itself only while Pilot works."""
+    if sys.platform != "win32":
+        return
     global _thread
     if _thread is None or not _thread.is_alive():
         _thread = threading.Thread(target=_run, daemon=True, name="pilot-cursor")
@@ -82,6 +80,10 @@ def _run() -> None:
 
 
 def _loop() -> None:  # noqa: PLR0915
+    import numpy as np
+    from PIL import Image
+
+    from ultron import cursor_render as cr
     from ultron.server import desktop_control as dc
 
     u32, g32 = ctypes.windll.user32, ctypes.windll.gdi32

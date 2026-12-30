@@ -236,6 +236,7 @@ _RISKY = re.compile(
     r"|^close( tab| window)?$",
     re.I,
 )
+_DROP_RISKY = re.compile(r"\b(recycle bin|trash|bin)\b", re.I)
 _TEXT_BOXES = {"Edit", "Document", "ComboBox"}
 _RISKY_KEYS = {
     "alt+f4",
@@ -609,19 +610,36 @@ def active_window() -> WindowInfo | None:
 def _rank_window(win: WindowInfo, want: str, alias: str) -> int:
     title = win.title.lower()
     wclass = win.wm_class.lower()
+    class_tokens = set(re.findall(r"[a-z0-9._-]+", wclass))
+    best = 0
     for needle in (want, alias):
         n = needle.lower().strip()
         if not n:
             continue
-        if title == n or wclass == n:
-            return 3
-        if re.search(rf"\b{re.escape(n)}\b", title) or re.search(
-            rf"\b{re.escape(n)}\b", wclass
-        ):
-            return 2
-        if n in title or n in wclass:
-            return 1
-    return 0
+        class_hit = (
+            n == wclass
+            or n in class_tokens
+            or bool(re.search(rf"\b{re.escape(n)}\b", wclass))
+            or n in wclass
+        )
+        title_exact = title == n
+        title_word = bool(re.search(rf"\b{re.escape(n)}\b", title))
+        title_sub = n in title
+        if class_hit and (title_exact or title_word):
+            rank = 5
+        elif class_hit and title_sub:
+            rank = 4
+        elif title_exact:
+            rank = 3
+        elif class_hit:
+            rank = 2
+        elif title_word or title_sub:
+            rank = 1
+        else:
+            rank = 0
+        if rank > best:
+            best = rank
+    return best
 
 
 def _find_hwnd(want: str, alias: str = "", min_rank: int = 1) -> int | None:
@@ -658,8 +676,12 @@ def app_window(app: str) -> int | None:
 
 def _window(app: str) -> WindowInfo | None:
     want = (app or "").strip()
-    if not want:
-        return active_window()
+    if not want or want.lower() in {"active", "current", "this"}:
+        win = active_window()
+        if win is not None:
+            return win
+        wins = list_windows()
+        return wins[0] if wins else None
     wid = _find_hwnd(want, _APPS.get(want.lower(), want))
     return _window_info(wid) if wid is not None else None
 
@@ -850,6 +872,8 @@ def type_text(text: str, *, newline: str = "enter", delay_ms: int = 12) -> None:
         if HALT():
             return
         if chunk:
+            if GLIDE:
+                CURSOR["state"] = "typing"
             _check_ok(
                 _run_cmd(
                     [
@@ -1514,6 +1538,27 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
             t_spot = _spot(win, dst, args.get("target_nth"))
             if not isinstance(t_spot, tuple):
                 return t_spot
+            seen = [s_spot[2], t_spot[2]]
+            if any(
+                _RISKY.search(t) or _DROP_RISKY.search(t)
+                for t in (src, dst, seen[0], seen[1])
+            ):
+                return {
+                    "confirm": (
+                        f"I'm about to drag “{src}” onto “{dst}” in {win.title}. "
+                        "That may delete, send or move something. "
+                        "Say yes to drag it, or cancel."
+                    ),
+                    "action": "drag",
+                    "args": {
+                        "app": app,
+                        "source": src,
+                        "target": dst,
+                        "source_nth": args.get("source_nth"),
+                        "target_nth": args.get("target_nth"),
+                        "seen": seen,
+                    },
+                }
             return execute(
                 "drag",
                 {
@@ -1522,7 +1567,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
                     "target": dst,
                     "source_at": [s_spot[0], s_spot[1]],
                     "target_at": [t_spot[0], t_spot[1]],
-                    "seen": [s_spot[2], t_spot[2]],
+                    "seen": seen,
                 },
             )
 

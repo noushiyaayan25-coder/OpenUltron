@@ -520,10 +520,16 @@ def _env_disabled(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def desktop_control_enabled() -> bool:  # Windows only (UI Automation)
-    return sys.platform == "win32" and not _env_disabled(
-        "ULTRON_DISABLE_DESKTOP_CONTROL"
-    )
+def desktop_control_enabled() -> bool:
+    if _env_disabled("ULTRON_DISABLE_DESKTOP_CONTROL"):
+        return False
+    if sys.platform == "win32":
+        return True
+    if sys.platform.startswith("linux"):
+        from ultron.server import linux_desktop_caps
+
+        return linux_desktop_caps.is_linux_x11_ready()
+    return False
 
 
 def _bugbounty_enabled() -> bool:
@@ -1354,12 +1360,10 @@ def _pilot(on: bool) -> str:
         from ultron.server import linux_desktop_caps
 
         reason = linux_desktop_caps.unsupported_reason()
-        if reason:
-            return f"Pilot mode is unavailable here. {reason}"
         return (
-            "Pilot mode's Linux X11 desktop backend is not wired up yet. "
-            "X11 session capabilities were detected, so it remains disabled "
-            "until the X11 backend is added."
+            f"Pilot mode is unavailable here. {reason}"
+            if reason
+            else "Pilot mode is unavailable on this desktop session."
         )
     from ultron.server import pilot_mode
 
@@ -1759,7 +1763,24 @@ def _prefetch(conv: str, said: str, recent: str = "") -> str | None:
         and not _ULTRON_BROWSER.search(ask)
         and not _LAUNCH_BROWSER.fullmatch(ask.strip(" .!?"))
     ):
-        app = "Chrome" if re.search(r"\bchrome\b", ask + recent, re.I) else "Edge"
+        ctx_text = ask + recent
+        if sys.platform == "win32":
+            app = "Chrome" if re.search(r"\bchrome\b", ctx_text, re.I) else "Edge"
+        else:
+            app = next(
+                (
+                    label
+                    for pat, label in (
+                        (r"\bfirefox\b", "Firefox"),
+                        (r"\bchromium\b", "Chromium"),
+                        (r"\bchrome\b", "Chrome"),
+                        (r"\bbrave\b", "Brave"),
+                        (r"\bedge\b", "Edge"),
+                    )
+                    if re.search(pat, ctx_text, re.I)
+                ),
+                "",
+            )
         page = _run_tool(conv, "desktop_elements", {"app": app}, said)
         named = re.findall(r"[a-z]{4,}", ask.lower())
         if not (implied and "can't see a window" in page) and not (

@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -29,6 +31,7 @@ import psutil
 from ultron.core.utils import open_path
 
 _MAC = sys.platform == "darwin"
+_LINUX = sys.platform.startswith("linux")
 
 # site -> when open_website last opened it. ponytail: time only; a tab closed
 # within 3 minutes is "still open" until then.
@@ -200,6 +203,41 @@ _ALIASES = {
 }
 
 
+_LINUX_ALIASES: dict[str, tuple[str, ...]] = {
+    "chrome": ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"),
+    "google chrome": (
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+    ),
+    "chromium": ("chromium", "chromium-browser"),
+    "edge": ("microsoft-edge", "microsoft-edge-stable"),
+    "microsoft edge": ("microsoft-edge", "microsoft-edge-stable"),
+    "firefox": ("firefox", "firefox-esr"),
+    "brave": ("brave-browser", "brave"),
+    "calculator": ("gnome-calculator", "kcalc", "galculator", "mate-calc", "xcalc"),
+    "calc": ("gnome-calculator", "kcalc", "galculator", "mate-calc", "xcalc"),
+    "file manager": ("nautilus", "dolphin", "thunar", "nemo", "pcmanfm"),
+    "files": ("nautilus", "dolphin", "thunar", "nemo", "pcmanfm"),
+    "terminal": (
+        "gnome-terminal",
+        "konsole",
+        "xfce4-terminal",
+        "x-terminal-emulator",
+        "xterm",
+        "kitty",
+        "alacritty",
+    ),
+    "vs code": ("code",),
+    "vscode": ("code",),
+    "visual studio code": ("code",),
+    "settings": ("gnome-control-center", "systemsettings"),
+    "text editor": ("gnome-text-editor", "gedit", "kate", "mousepad", "xed"),
+    "notepad": ("gnome-text-editor", "gedit", "kate", "mousepad", "xed"),
+}
+
+
 # -- helpers -------------------------------------------------------------------
 
 
@@ -213,14 +251,103 @@ def _app_dirs() -> list[Path]:
     ]
 
 
+def _linux_desktop_dirs() -> list[Path]:
+    """Standard FreeDesktop .desktop application directories on Linux."""
+    return [
+        Path.home() / ".local/share/applications",
+        Path("/usr/local/share/applications"),
+        Path("/usr/share/applications"),
+        Path("/var/lib/snapd/desktop/applications"),
+        Path("/var/lib/flatpak/exports/share/applications"),
+    ]
+
+
+def _parse_desktop_entry(path: Path) -> tuple[str, str] | None:
+    """Return (Name, Exec) from a visible Application .desktop file, else None."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    in_entry = False
+    entry_type = ""
+    name = ""
+    exec_cmd = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            if in_entry:
+                break
+            in_entry = line == "[Desktop Entry]"
+            continue
+        if not in_entry or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if k == "Type":
+            entry_type = v
+        elif k in ("NoDisplay", "Hidden") and v.lower() == "true":
+            return None
+        elif k == "Name" and not name:
+            name = v
+        elif k == "Exec" and not exec_cmd:
+            exec_cmd = v
+    if entry_type and entry_type != "Application":
+        return None
+    if not name or not exec_cmd:
+        return None
+    return name, exec_cmd
+
+
+def _launch_linux_command(argv: list[str]) -> None:
+    """Launch a Linux desktop app detached without blocking the server."""
+    subprocess.Popen(
+        argv,
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _launch_linux_desktop(path: Path, exec_cmd: str) -> None:
+    """Launch a Linux .desktop entry cleanly."""
+    if shutil.which("gtk-launch"):
+        try:
+            _launch_linux_command(["gtk-launch", path.name])
+            return
+        except OSError:
+            pass
+    parts = [
+        p
+        for p in shlex.split(exec_cmd)
+        if not (len(p) == 2 and p.startswith("%") and p[1] in "fFuUick")
+    ]
+    if not parts:
+        raise FileNotFoundError(f"Empty Exec command in {path}")
+    _launch_linux_command(parts)
+
+
 def _start_menu_shortcuts() -> dict[str, Path]:
-    """App name -> what opens it: Start Menu shortcuts on Windows, installed apps on macOS."""
+    """App name -> shortcut path (Start Menu on Windows, .app on macOS, .desktop on Linux)."""
     if _MAC:
         # One level only: an .app bundle nests its own helper apps.
         found: dict[str, Path] = {}
         for root in _app_dirs():
             for app in root.glob("*.app"):
                 found.setdefault(app.stem.lower(), app)
+        return found
+    if _LINUX:
+        found = {}
+        for root in _linux_desktop_dirs():
+            if not root.exists():
+                continue
+            for entry in root.glob("*.desktop"):
+                parsed = _parse_desktop_entry(entry)
+                if parsed is not None:
+                    found.setdefault(parsed[0].lower(), entry)
         return found
     roots = [
         Path(os.environ.get("ProgramData", r"C:\ProgramData"))
@@ -242,6 +369,8 @@ def _match_processes(name: str) -> list[psutil.Process]:
     want = name.lower().strip().removesuffix(".exe")
     exe_targets = {k for k, v in _NAMES.items() if want in v.lower() or want == k}
     exe_targets.add(_ALIASES.get(want, want))
+    if _LINUX:
+        exe_targets.update(_LINUX_ALIASES.get(want, ()))
     procs = []
     for p in psutil.process_iter(["name", "username"]):
         exe = (p.info["name"] or "").lower().removesuffix(".exe")
@@ -314,6 +443,8 @@ _APPROVED = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved
 
 
 def _startup_entries() -> list[dict[str, Any]]:
+    if sys.platform != "win32":
+        return []
     import winreg
 
     out = []
@@ -363,6 +494,31 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
 
             focus(hwnd)
             return f"{target} was already open; I brought it to the front."
+        if _LINUX and not _MAC:
+            candidates = _LINUX_ALIASES.get(key, (key,))
+            for cmd in candidates:
+                exe = shutil.which(cmd)
+                if exe:
+                    _launch_linux_command([exe])
+                    return f"Opened {target}."
+            desktops = _start_menu_shortcuts()
+            hit_name = key if key in desktops else None
+            if hit_name is None:
+                partial = [n for n in desktops if key in n]
+                partial.sort(
+                    key=lambda n: (
+                        not re.search(rf"\b{re.escape(key)}\b", n),
+                        len(n),
+                    )
+                )
+                hit_name = partial[0] if partial else None
+            if hit_name is not None:
+                path = desktops[hit_name]
+                parsed = _parse_desktop_entry(path)
+                if parsed is not None:
+                    _launch_linux_desktop(path, parsed[1])
+                    return f"Opened {parsed[0]}."
+            return f"I couldn't find an app called {target} on this PC."
         if key in _ALIASES and not _MAC:  # the list holds Windows targets
             open_path(_ALIASES[key])  # a fixed allow-list target
             return f"Opened {target}."
@@ -419,7 +575,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         }
 
     if name == "system_status":
-        disk = shutil.disk_usage("C:\\")
+        disk = shutil.disk_usage("C:\\" if sys.platform == "win32" else "/")
         mem = psutil.virtual_memory()
         # ponytail: rank by memory only; timing CPU per process took ~10 s on
         # this laptop. Overall CPU % is still reported.

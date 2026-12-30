@@ -19,6 +19,7 @@ import logging
 import os
 import queue
 import re
+import sys
 import threading
 import time
 import uuid
@@ -118,7 +119,10 @@ _CHANGES = {"open"}  # a new window: its controls must be read before going on
 _REPEATABLE = {"press", "scroll", "wait", "say"}
 _WINDOW = re.compile(r'"window":\s*"((?:[^"\\]|\\.)*)"')
 _FAIL_RESULT = re.compile(
-    r"^(?:I couldn't|I can't|That isn't|Nothing to|Tool failed:|Windows wouldn't|"
+    r"^(?:I couldn't|I can't|That isn't|Nothing to|Tool failed:|"
+    r"(?:Windows|X11) wouldn't|Wayland session|X11 session|No X11|"
+    r"xdotool is required|Unsupported desktop|That window is gone|"
+    r"There is no item|“[^”]+” is no longer there|X11\s.+?\bfailed|"
     r"Unknown tool|Owner lock is on|The user switched the tool|Stopped:|Skipped:)",
     re.I,
 )
@@ -213,7 +217,26 @@ def validate_command(
     return True, ""
 
 
-# -- stop switches (Windows + programmatic cancel on all platforms) -------------
+# -- stop switches (Windows + Linux X11 + programmatic cancel on all platforms) ---
+
+
+def _can_read_x11_cursor() -> bool:
+    if not sys.platform.startswith("linux") or not os.environ.get("DISPLAY"):
+        return False
+    from ultron.server import desktop_control
+
+    return callable(getattr(desktop_control, "cursor_pos", None))
+
+
+def _x11_esc_ready() -> bool:
+    if not sys.platform.startswith("linux") or not os.environ.get("DISPLAY"):
+        return False
+    try:
+        import importlib.util
+
+        return importlib.util.find_spec("Xlib") is not None
+    except Exception:  # noqa: BLE001
+        return False
 
 
 class _Stop:
@@ -225,7 +248,13 @@ class _Stop:
         self.cursor: tuple[int, int] | None = None
         self._done = threading.Event()
         if hasattr(ctypes, "windll"):
-            threading.Thread(target=self._watch, daemon=True, name="pilot-esc").start()
+            threading.Thread(
+                target=self._watch, daemon=True, name="pilot-esc"
+            ).start()
+        elif _x11_esc_ready():
+            threading.Thread(
+                target=self._watch_x11, daemon=True, name="pilot-esc-x11"
+            ).start()
 
     def cancel(self, reason: str = "Pilot run cancelled.") -> None:
         if not self.why:
@@ -248,12 +277,50 @@ class _Stop:
             was_down = down
             time.sleep(0.025)
 
+    def _watch_x11(self) -> None:
+        try:
+            from Xlib import XK, display  # type: ignore[import-not-found]
+        except Exception:  # noqa: BLE001
+            return
+        disp = None
+        try:
+            disp = display.Display()
+            esc_code = disp.keysym_to_keycode(XK.XK_Escape)
+            if not esc_code:
+                return
+            byte_idx, bit_mask = esc_code // 8, 1 << (esc_code % 8)
+            presses: list[float] = []
+            was_down = False
+            while not self._done.is_set():
+                keymap = disp.query_keymap()
+                down = bool(keymap[byte_idx] & bit_mask)
+                if down and not was_down and time.time() > self.quiet_until:
+                    now = time.time()
+                    presses = [t for t in presses if now - t < 1.0] + [now]
+                    if len(presses) >= 2:
+                        self.why = "You pressed Esc twice, so I stopped."
+                        return
+                was_down = down
+                time.sleep(0.025)
+        except Exception:  # noqa: BLE001
+            return
+        finally:
+            if disp is not None:
+                try:
+                    disp.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
     def mark(self) -> None:  # where our last action left the pointer
-        if hasattr(ctypes, "windll"):
+        if hasattr(ctypes, "windll") or _can_read_x11_cursor():
             self.cursor = _cursor_pos()
 
     def moved(self) -> bool:
-        if self.cursor and not self.why and hasattr(ctypes, "windll"):
+        if (
+            self.cursor
+            and not self.why
+            and (hasattr(ctypes, "windll") or _can_read_x11_cursor())
+        ):
             x, y = _cursor_pos()
             if abs(x - self.cursor[0]) + abs(y - self.cursor[1]) > MOVED_PX:
                 self.why = "You moved the mouse, so I stopped."
@@ -264,9 +331,21 @@ class _Stop:
 
 
 def _cursor_pos() -> tuple[int, int]:
-    pt = (ctypes.c_long * 2)()
-    ctypes.windll.user32.GetCursorPos(pt)
-    return pt[0], pt[1]
+    if hasattr(ctypes, "windll"):
+        pt = (ctypes.c_long * 2)()
+        ctypes.windll.user32.GetCursorPos(pt)
+        return pt[0], pt[1]
+    if sys.platform.startswith("linux"):
+        try:
+            from ultron.server import desktop_control
+
+            fn = getattr(desktop_control, "cursor_pos", None)
+            if callable(fn):
+                pos = fn()
+                return int(pos[0]), int(pos[1])
+        except Exception:  # noqa: BLE001
+            return (0, 0)
+    return (0, 0)
 
 
 def stop_run(reason: str = "Cancelled by user.") -> bool:
@@ -830,8 +909,6 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
     desktop_control.HALT = lambda: bool(stop.why)  # Esc also ends a long typing
     desktop_control.GLIDE = True  # the pointer flies to each target, so you see it move
     if hasattr(desktop_control, "CURSOR"):  # the floating cursor starts at the pointer
-        from ultron import pilot_cursor
-
         x, y = _cursor_pos()
         _cursor(
             x=x,
@@ -844,7 +921,10 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
             target=None,
             linger=0.0,
         )
-        pilot_cursor.start()
+        if sys.platform == "win32":
+            from ultron import pilot_cursor
+
+            pilot_cursor.start()
     done_lines: list[str] = []
     failed_keys: set[str] = set()
     opened = ""  # an app Pilot just opened: read that window, not whatever is in front

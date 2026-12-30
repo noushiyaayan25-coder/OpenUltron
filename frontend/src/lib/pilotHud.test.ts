@@ -148,4 +148,41 @@ describe('pilotHud state and backend integration helpers', () => {
     expect(diag.hint).toBe(DISCONNECTED_PROVIDER.hint);
     expect(diag.model).toBe('nvidia/qwen/qwen4-35b-a3b');
   });
+
+  it('surfaces unsupported desktop session summary and hint when provider is connected', () => {
+    const meta = applyPilotStatus(INITIAL_PILOT_META, {
+      on: false,
+      running: false,
+      phase: 'idle',
+      provider: CONNECTED_PROVIDER,
+      desktop: {
+        session_type: 'wayland',
+        desktop_backend: 'none',
+        supported: false,
+        partial: false,
+        summary: 'Wayland session detected; native Wayland Pilot Mode desktop control is not supported yet.',
+        hint: 'Log into an X11 session for Pilot Mode desktop automation.',
+      },
+    });
+    expect(meta.error).toContain('Wayland');
+    expect(meta.errorKind).toBe('desktop_wayland');
+    expect(meta.errorHint).toContain('X11');
+
+    const ready = applyPilotStatus(meta, {
+      on: true,
+      running: false,
+      phase: 'ready',
+      provider: CONNECTED_PROVIDER,
+      desktop: {
+        session_type: 'x11',
+        desktop_backend: 'x11',
+        supported: true,
+        partial: true,
+        summary: 'X11 Pilot Mode core is ready; optional capabilities missing: ocr.',
+        hint: '',
+      },
+    });
+    expect(ready.error).toBe('');
+    expect(ready.errorKind).toBe('');
+  });
 });
