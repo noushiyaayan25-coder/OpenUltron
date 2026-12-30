@@ -1069,8 +1069,10 @@ def _asks_for_secret(lines: list[list[list[Any]]]) -> bool:
 # -- AT-SPI2 accessibility tree ----------------------------------------------------
 
 
-def _load_atspi() -> tuple[str, Any]:
-    """Load pyatspi or gi.repository.Atspi if available; never raises."""
+_SYSTEM_DIST_PACKAGES = "/usr/lib/python3/dist-packages"
+
+
+def _try_import_atspi() -> tuple[str, Any]:
     try:
         import pyatspi  # type: ignore[import-not-found]
 
@@ -1086,6 +1088,28 @@ def _load_atspi() -> tuple[str, Any]:
         return "gi.repository.Atspi", Atspi
     except Exception:  # noqa: BLE001
         return "", None
+
+
+def _load_atspi() -> tuple[str, Any]:
+    """Load pyatspi or gi.repository.Atspi if available; never raises."""
+    import sys
+
+    kind, mod = _try_import_atspi()
+    if kind:
+        return kind, mod
+    # Ubuntu installs python3-pyatspi / python3-gi under /usr/lib/python3/dist-packages,
+    # which isolated uv/venv environments do not include by default.
+    if (
+        sys.platform.startswith("linux")
+        and os.path.isdir(_SYSTEM_DIST_PACKAGES)
+        and _SYSTEM_DIST_PACKAGES not in sys.path
+    ):
+        sys.path.append(_SYSTEM_DIST_PACKAGES)
+        kind, mod = _try_import_atspi()
+        if kind:
+            return kind, mod
+        sys.path.remove(_SYSTEM_DIST_PACKAGES)
+    return "", None
 
 
 def atspi_available() -> bool:
@@ -1287,8 +1311,9 @@ def _find_element(win: WindowInfo, name: str) -> _El | None:
     if not want:
         return None
     elements, _note = list_elements(win)
+    pool = elements or _SHOWN.get(win.handle, [])
     exact = partial = None
-    for el in elements:
+    for el in pool:
         label = el.name.lower().strip()
         if label == want:
             exact = el
@@ -1296,6 +1321,40 @@ def _find_element(win: WindowInfo, name: str) -> _El | None:
         if want in label and (partial is None or len(label) < len(partial.name)):
             partial = el
     return exact or partial
+
+
+def _ocr_elements(
+    lines: list[list[list[Any]]], left: int, top: int, *, limit: int = 40
+) -> list[_El]:
+    """Convert OCR bounding boxes into clickable fallback elements."""
+    out: list[_El] = []
+    for words in lines:
+        if not words:
+            continue
+        label = " ".join(str(w[0]) for w in words).strip()
+        if not label:
+            continue
+        x0 = min(int(w[1]) for w in words)
+        y0 = min(int(w[2]) for w in words)
+        x1 = max(int(w[1]) + int(w[3]) for w in words)
+        y1 = max(int(w[2]) + int(w[4]) for w in words)
+        bw = max(1, x1 - x0)
+        bh = max(1, y1 - y0)
+        out.append(
+            _El(
+                name=label[:60],
+                type="Text",
+                x=left + x0 + bw // 2,
+                y=top + y0 + bh // 2,
+                password=bool(_SECRET_FIELD.search(label)),
+                w=bw,
+                h=bh,
+                role="ocr",
+            )
+        )
+        if len(out) >= limit:
+            break
+    return out
 
 
 def _read_window_ocr(
@@ -1338,10 +1397,19 @@ def observe_window(app: str = "", *, include_ocr: bool = False) -> dict[str, Any
         page["text"] = texts
     notes = [note] if note else []
     if include_ocr or not elements:
-        ocr_lines, _lx, _ly, ocr_note = _read_window_ocr(win)
+        ocr_lines, lx, ly, ocr_note = _read_window_ocr(win)
         if ocr_lines:
             ocr_text = [" ".join(w[0] for w in row)[:100] for row in ocr_lines[:20]]
             page["ocr_text"] = ocr_text
+            if not elements:
+                ocr_els = _ocr_elements(ocr_lines, lx, ly)
+                if ocr_els:
+                    _SHOWN[win.handle] = ocr_els
+                    page["elements"] = [
+                        f"#{i} {e.type} {e.name[:60]}"
+                        for i, e in enumerate(ocr_els, 1)
+                    ]
+                    notes.append("Using OCR visual elements.")
         elif ocr_note and not elements:
             notes.append(ocr_note)
     if notes:

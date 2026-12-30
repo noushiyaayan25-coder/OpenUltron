@@ -39,10 +39,30 @@ def _default_has_module(name: str) -> bool:
     for i in range(1, len(parts) + 1):
         dotted = ".".join(parts[:i])
         try:
-            if importlib.util.find_spec(dotted) is None:
-                return False
+            if importlib.util.find_spec(dotted) is not None:
+                continue
         except (ImportError, ModuleNotFoundError, ValueError):
-            return False
+            pass
+        # Ubuntu apt installs python3-pyatspi / python3-gi under /usr/lib/python3/dist-packages.
+        if (
+            sys.platform.startswith("linux")
+            and name in ("pyatspi", "gi.repository.Atspi")
+            and os.path.isdir("/usr/lib/python3/dist-packages")
+        ):
+            extra = "/usr/lib/python3/dist-packages"
+            added = False
+            if extra not in sys.path:
+                sys.path.append(extra)
+                added = True
+            try:
+                if importlib.util.find_spec(dotted) is not None:
+                    continue
+            except (ImportError, ModuleNotFoundError, ValueError):
+                pass
+            finally:
+                if added and extra in sys.path:
+                    sys.path.remove(extra)
+        return False
     return True
 
 
