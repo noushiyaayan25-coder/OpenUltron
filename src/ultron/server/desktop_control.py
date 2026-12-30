@@ -18,6 +18,7 @@ import ctypes.wintypes as w
 import functools
 import math
 import re
+import sys
 import time
 from typing import Any, NamedTuple
 
@@ -250,8 +251,8 @@ _VK = {
 }
 _VK.update({f"f{i}": 0x6F + i for i in range(1, 13)})
 
-_user32 = ctypes.windll.user32
-_kernel32 = ctypes.windll.kernel32
+_user32 = ctypes.windll.user32 if hasattr(ctypes, "windll") else None
+_kernel32 = ctypes.windll.kernel32 if hasattr(ctypes, "windll") else None
 
 
 # -- real input --------------------------------------------------------------------
@@ -1321,6 +1322,82 @@ def execute(action: str, args: dict[str, Any]) -> str:
                 else ", but nothing on the page changed."
             )
     return f"Unknown desktop action {action}"
+
+
+# Dispatch to the Linux X11 backend on Linux while preserving the entire Windows
+# implementation above intact. Mutable dicts (CURSOR, _HWNDS) are shared by
+# reference; GLIDE and HALT are synced before stateful calls so pilot_mode can
+# reassign desktop_control.GLIDE / desktop_control.HALT seamlessly.
+if sys.platform.startswith("linux"):
+    from ultron.server import desktop_control_linux as _linux
+
+    TOOLS = _linux.TOOLS
+    NAMES = _linux.NAMES
+    WindowInfo = _linux.WindowInfo
+    DesktopBackendError = _linux.DesktopBackendError
+    CURSOR = _linux.CURSOR
+    _HWNDS = _linux._HWNDS
+    _SHOWN = _linux._SHOWN
+    list_windows = _linux.list_windows
+    active_window = _linux.active_window
+    window_geometry = _linux.window_geometry
+    cursor_pos = _linux.cursor_pos
+    capture_window = _linux.capture_window
+    ocr_png_bytes = _linux.ocr_png_bytes
+    observe_window = _linux.observe_window
+    atspi_available = _linux.atspi_available
+    list_elements = _linux.list_elements
+    app_window = _linux.app_window
+    switch_to_tab = _linux.switch_to_tab
+    _find_hwnd = _linux._find_hwnd
+    focus = _linux.focus
+    shown_name = _linux.shown_name
+
+    def _sync_linux() -> None:
+        _linux.GLIDE = GLIDE
+        _linux.HALT = HALT
+
+    def aim(el: Any) -> None:
+        _sync_linux()
+        _linux.aim(el)
+
+    def move_to(x: int, y: int) -> None:
+        _sync_linux()
+        _linux.move_to(x, y)
+
+    def click_at(x: int, y: int, *, double: bool = False, right: bool = False) -> None:
+        _sync_linux()
+        _linux.click_at(x, y, double=double, right=right)
+
+    def scroll(
+        direction: str,
+        *,
+        steps: int = 3,
+        x: int | None = None,
+        y: int | None = None,
+    ) -> None:
+        _sync_linux()
+        _linux.scroll(direction, steps=steps, x=x, y=y)
+
+    def drag(start: tuple[int, int], end: tuple[int, int]) -> None:
+        _sync_linux()
+        _linux.drag(start, end)
+
+    def press(combo: str) -> None:
+        _sync_linux()
+        _linux.press(combo)
+
+    def type_text(text: str, *, newline: str = "enter", delay_ms: int = 12) -> None:
+        _sync_linux()
+        _linux.type_text(text, newline=newline, delay_ms=delay_ms)
+
+    def run(name: str, args: dict[str, Any], said: str) -> Any:
+        _sync_linux()
+        return _linux.run(name, args, said)
+
+    def execute(action: str, args: dict[str, Any]) -> str:
+        _sync_linux()
+        return _linux.execute(action, args)
 
 
 if __name__ == "__main__":  # read-only self-check: what's in the active window?
