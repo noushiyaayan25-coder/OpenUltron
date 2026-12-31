@@ -672,9 +672,14 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         if time.monotonic() - _OPENED.get(base, -1e9) < 180 or _showing(
             base
         ):  # no duplicate tabs
+            hint = (
+                "desktop_click with app 'Edge' to read or click on it."
+                if sys.platform == "win32"
+                else "desktop_click to read or click on it."
+            )
             return (
                 f"{host} is already open in the user's browser. Use desktop_elements and "
-                "desktop_click with app 'Edge' to read or click on it."
+                f"{hint}"
             )
         if base.split(".")[0] in said.lower() or base in said.lower():
             webbrowser.open(url)

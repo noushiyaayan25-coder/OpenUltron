@@ -80,13 +80,28 @@ PROVIDERS = {  # name: (OpenAI-compatible base URL, key name, default model)
 
 
 def _endpoint(model: str) -> tuple[str, dict[str, str], str]:
-    """(chat URL, headers, model): OmniRoute, or the provider ULTRON_PROVIDER names."""
+    """(chat URL, headers, model): OmniRoute, local Ollama, or the provider ULTRON_PROVIDER names."""
+    from ultron.server.cloud_router import _load_keys
+
     name = os.environ.get("ULTRON_PROVIDER", "").strip().lower()
+    if name == "ollama":
+        base = os.environ.get("ULTRON_API_BASE", "").strip() or ollama_host()
+        base = normalize_openai_base_url(base)
+        override = (
+            os.environ.get("ULTRON_BRAIN_MODEL", "").strip()
+            or os.environ.get("OMNIROUTE_LOCAL_FALLBACK", "").strip()
+        )
+        chosen = override or (
+            "qwen3:0.6b" if model in (CLOUD_MODEL, "ultron-free", "") else model
+        )
+        return f"{base}/v1/chat/completions", {}, chosen
     if name not in PROVIDERS:
-        key = os.environ.get("OMNIROUTE_API_KEY", "").strip()
+        key = (
+            os.environ.get("OMNIROUTE_API_KEY", "").strip()
+            or _load_keys().get("OMNIROUTE_API_KEY", "").strip()
+        )
         headers = {"Authorization": f"Bearer {key}"} if key else {}
         return f"{OMNIROUTE}/v1/chat/completions", headers, model
-    from ultron.server.cloud_router import _load_keys
 
     base, key_name, default = PROVIDERS[name]
     base = os.environ.get("ULTRON_API_BASE", base).rstrip("/")
@@ -235,7 +250,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "app_usage",
-            "description": "How long the user used each app on their Windows PC (minutes per app) and which app is open now.",
+            "description": "How long the user used each app on their PC (minutes per app) and which app is open now.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -536,10 +551,23 @@ def _bugbounty_enabled() -> bool:
     return not _env_disabled("ULTRON_DISABLE_BUGBOUNTY")
 
 
+_GUARD_DESKTOP_LINUX = (
+    "For any Linux desktop app, a page in the user's own browser (Firefox/Chrome/Chromium, e.g. after open_website) "
+    "or a browser's own pop-ups/prompts, use desktop_elements (AT-SPI2/OCR) then desktop_click "
+    "(real mouse), desktop_type and desktop_keys (real keyboard): so you CAN see and use the user's own "
+    "browser, signed in as them; never say you can't. Never assume Windows apps like Edge or Notepad unless open. "
+    "Never say something isn't on the screen before looking with desktop_elements in this turn. If what the user "
+    "named isn't there, say so in one sentence and stop: don't press keys, go back or search to hunt for it. "
+)
+
+
 def _guard_prompt() -> str:
+    desktop_prompt = (
+        _GUARD_DESKTOP_LINUX if sys.platform.startswith("linux") else _GUARD_DESKTOP
+    )
     return (
         _GUARD_INTRO
-        + (_GUARD_DESKTOP if desktop_control_enabled() else "")
+        + (desktop_prompt if desktop_control_enabled() else "")
         + _GUARD_CORE_TOOLS
         + (_GUARD_BUGBOUNTY if _bugbounty_enabled() else "")
         + _GUARD_OUTRO
@@ -627,9 +655,11 @@ _STARTED = time.time()
 _OMNIROUTE_DOWN_UNTIL = 0.0
 
 
-def _local_payload(messages: list[dict[str, Any]], *, stream: bool) -> dict[str, Any]:
+def _local_payload(
+    messages: list[dict[str, Any]], *, stream: bool, model: str | None = None
+) -> dict[str, Any]:
     return {
-        "model": LOCAL_MODEL,
+        "model": model or LOCAL_MODEL,
         "messages": [
             {"role": m["role"], "content": m.get("content") or ""}
             for m in messages
@@ -669,42 +699,45 @@ class _NoLocalModel(_NoBrain):
     """Ollama is running, but LOCAL_MODEL was never pulled."""
 
 
-def _check_local(r: httpx.Response) -> None:
+def _check_local(r: httpx.Response, model: str | None = None) -> None:
     """raise_for_status, but a missing model (Ollama's 404) says how to get it."""
+    target = model or LOCAL_MODEL
     try:
         r.raise_for_status()
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code != 404:
             raise
         raise _NoLocalModel(
-            f"My offline model isn't installed. Run: ollama pull {LOCAL_MODEL}"
+            f"My offline model isn't installed. Run: ollama pull {target}"
         ) from exc
 
 
-def _local(messages: list[dict[str, Any]]) -> dict[str, Any]:
+def _local(messages: list[dict[str, Any]], *, model: str | None = None) -> dict[str, Any]:
+    target = model or LOCAL_MODEL
     t = time.time()
     r = httpx.post(
         f"{LOCAL_URL}/api/chat",
-        json=_local_payload(messages, stream=False),
+        json=_local_payload(messages, stream=False, model=target),
         timeout=httpx.Timeout(120, connect=2.0),
     )
-    _check_local(r)
-    _BRAIN.update(model=LOCAL_MODEL, ms=int((time.time() - t) * 1000))
+    _check_local(r, model=target)
+    _BRAIN.update(model=target, ms=int((time.time() - t) * 1000))
     content = (r.json().get("message") or {}).get("content") or ""
     return {"role": "assistant", "content": content}
 
 
-def _local_stream(messages: list[dict[str, Any]]):
+def _local_stream(messages: list[dict[str, Any]], *, model: str | None = None):
     """Stream tokens from Ollama's native /api/chat so speech starts fast."""
+    target = model or LOCAL_MODEL
     content, t = "", time.time()
     marked = False
     with httpx.stream(
         "POST",
         f"{LOCAL_URL}/api/chat",
-        json=_local_payload(messages, stream=True),
+        json=_local_payload(messages, stream=True, model=target),
         timeout=httpx.Timeout(120, connect=2.0, read=60),
     ) as r:
-        _check_local(r)
+        _check_local(r, model=target)
         for line in r.iter_lines():
             if not line.strip():
                 continue
@@ -715,14 +748,14 @@ def _local_stream(messages: list[dict[str, Any]]):
             delta = (chunk.get("message") or {}).get("content") or ""
             if delta:
                 if not marked:
-                    _BRAIN.update(model=LOCAL_MODEL, ms=int((time.time() - t) * 1000))
+                    _BRAIN.update(model=target, ms=int((time.time() - t) * 1000))
                     marked = True
                 content += delta
                 yield delta
             if chunk.get("done"):
                 break
     if not marked:
-        _BRAIN.update(model=LOCAL_MODEL, ms=int((time.time() - t) * 1000))
+        _BRAIN.update(model=target, ms=int((time.time() - t) * 1000))
     return {"role": "assistant", "content": content}
 
 
@@ -1551,7 +1584,10 @@ _INSTANT: list[tuple[re.Pattern[str], Any]] = [
         ),
         lambda m: (
             "desktop_keys",
-            {"keys": "page" + m.group(3).lower(), "app": "Edge"},
+            {
+                "keys": "page" + m.group(3).lower(),
+                "app": "Edge" if sys.platform == "win32" else "",
+            },
         ),
     ),
     (
@@ -1562,7 +1598,7 @@ _INSTANT: list[tuple[re.Pattern[str], Any]] = [
                 "keys": "ctrl+tab"
                 if m.group(4).lower() == "next"
                 else "ctrl+shift+tab",
-                "app": "Edge",
+                "app": "Edge" if sys.platform == "win32" else "",
             },
         ),
     ),
@@ -1574,7 +1610,7 @@ _INSTANT: list[tuple[re.Pattern[str], Any]] = [
                 "keys": "alt+left"
                 if (m.group(1) or m.group(3)).lower() in ("back", "previous")
                 else "alt+right",
-                "app": "Edge",
+                "app": "Edge" if sys.platform == "win32" else "",
             },
         ),
     ),
@@ -1650,11 +1686,13 @@ def _instant(conv: str, said: str) -> str | None:
             from ultron.server import pc_control
 
             key = args["name"].lower()
+            aliases = (
+                pc_control._ALIASES
+                if sys.platform == "win32"
+                else {**pc_control._ALIASES, **pc_control._LINUX_ALIASES}
+            )
             # Only well-known apps; anything else ("open wikipedia and press F12") needs the model.
-            if (
-                key not in pc_control._ALIASES
-                and key not in pc_control._start_menu_shortcuts()
-            ):
+            if key not in aliases and key not in pc_control._start_menu_shortcuts():
                 return None
         result = _run_tool(conv, name, args, said)
         if name == "desktop_keys" and result.startswith("Pressed"):
@@ -2152,9 +2190,12 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
             yield {"type": "tool", "name": fn.get("name", ""), "phase": "start"}
             if fn.get("name", "").startswith("browser_") and not own_browser:
                 # not offered this turn: a small model invents the call anyway
+                app_hint = (
+                    "with app 'Edge' " if sys.platform == "win32" else ""
+                )
                 result = (
                     "Not available: the user didn't ask for Ultron's browser. Use desktop_elements "
-                    "and desktop_click with app 'Edge' on the page the user has open."
+                    f"and desktop_click {app_hint}on the page the user has open."
                 )
             elif stalled >= 2 and fn.get("name", "") in {
                 "desktop_click",
@@ -2512,6 +2553,41 @@ def ultron_pilot_status(request: Request, refresh: bool = False) -> dict[str, An
     return pilot_mode.status(refresh=refresh)
 
 
+@ultron_router.post("/v1/ultron/pilot/pause")
+def ultron_pilot_pause(request: Request) -> dict[str, Any]:
+    """Pause the active Pilot run without cancelling it."""
+    _check(request)
+    from ultron.server import pilot_mode
+
+    paused = pilot_mode.pause_run("paused")
+    return {
+        "paused": paused,
+        "running": pilot_mode._RUN.locked(),
+        "on": pilot_mode.STATE["on"],
+        "phase": pilot_mode.STATE["phase"],
+        "status": pilot_mode.STATE["status"],
+        "step": pilot_mode.STATE["step"],
+    }
+
+
+@ultron_router.post("/v1/ultron/pilot/resume")
+def ultron_pilot_resume(request: Request) -> dict[str, Any]:
+    """Resume a paused Pilot run."""
+    _check(request)
+    from ultron.server import pilot_mode
+
+    resumed = pilot_mode.resume_run()
+    return {
+        "resumed": resumed,
+        "paused": bool(pilot_mode.STATE["paused"]),
+        "running": pilot_mode._RUN.locked(),
+        "on": pilot_mode.STATE["on"],
+        "phase": pilot_mode.STATE["phase"],
+        "status": pilot_mode.STATE["status"],
+        "step": pilot_mode.STATE["step"],
+    }
+
+
 @ultron_router.post("/v1/ultron/pilot/stop")
 def ultron_pilot_stop(request: Request, off: bool = False) -> dict[str, Any]:
     """Safely cancel an active Pilot run (and optionally switch Pilot mode off)."""
@@ -2523,6 +2599,7 @@ def ultron_pilot_stop(request: Request, off: bool = False) -> dict[str, Any]:
         pilot_mode.set_on(False)
     return {
         "stopped": stopped,
+        "paused": bool(pilot_mode.STATE["paused"]),
         "on": pilot_mode.STATE["on"],
         "phase": pilot_mode.STATE["phase"],
         "status": pilot_mode.STATE["status"],
@@ -2592,6 +2669,7 @@ def ultron_stats(request: Request) -> dict[str, Any]:
         "pilot": {
             "on": pilot_mode.active(),
             "running": pilot_mode._RUN.locked(),
+            "paused": bool(pilot_mode.STATE["paused"]),
             "phase": pilot_mode.STATE["phase"],
             "status": pilot_mode.STATE["status"],
             "step": pilot_mode.STATE["step"],
@@ -2965,6 +3043,7 @@ def ultron_events(
         "pilot_took": pilot_mode.STATE["took"],
         "pilot_phase": pilot_mode.STATE["phase"],
         "pilot_running": pilot_mode._RUN.locked(),
+        "pilot_paused": bool(pilot_mode.STATE["paused"]),
         "pilot_model": pilot_mode.STATE["active_model"],
         "pilot_fallback": pilot_mode.STATE["fallback_used"],
         "pilot_error": pilot_mode.STATE["last_error"],

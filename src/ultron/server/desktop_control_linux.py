@@ -600,7 +600,9 @@ def active_window() -> WindowInfo | None:
     _ensure_x11_ready()
     proc = _run_cmd(["xdotool", "getactivewindow"], timeout=3.0)
     if proc.returncode != 0:
-        return None
+        proc = _run_cmd(["xdotool", "getwindowfocus"], timeout=3.0)
+        if proc.returncode != 0:
+            return None
     raw = (proc.stdout or "").strip()
     if not raw.isdigit():
         return None
@@ -692,8 +694,12 @@ def focus(wid: int) -> bool:
     proc = _run_cmd(["xdotool", "windowactivate", "--sync", str(wid)], timeout=4.0)
     if proc.returncode != 0:
         proc = _run_cmd(["xdotool", "windowactivate", str(wid)], timeout=4.0)
+    if proc.returncode != 0:
+        proc = _run_cmd(["xdotool", "windowfocus", "--sync", str(wid)], timeout=4.0)
         if proc.returncode != 0:
-            return False
+            proc = _run_cmd(["xdotool", "windowfocus", str(wid)], timeout=4.0)
+            if proc.returncode != 0:
+                return False
     _SLEEP(0.05)
     cur = active_window()
     return cur is not None and cur.handle == wid
@@ -950,7 +956,15 @@ def capture_window(
                 f"Could not read bounds for window {wid}.", code="window_not_found"
             )
         x, y, w, h = geom
-        box = (x, y, x + w, y + h)
+        x0 = max(0, x)
+        y0 = max(0, y)
+        x1 = x + w
+        y1 = y + h
+        if x1 <= x0 or y1 <= y0:
+            raise DesktopBackendError(
+                f"Window {wid} is completely off-screen.", code="invalid_region"
+            )
+        box = (x0, y0, x1, y1)
 
     CURSOR["hidden"] = True
     try:

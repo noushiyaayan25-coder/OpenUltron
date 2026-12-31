@@ -184,5 +184,47 @@ describe('pilotHud state and backend integration helpers', () => {
     });
     expect(ready.error).toBe('');
     expect(ready.errorKind).toBe('');
+    expect(ready.desktopNote).toContain('optional capabilities missing: ocr');
+  });
+
+  it('tracks paused and resumed states across events and status updates', () => {
+    const paused = applyPilotEvents(
+      INITIAL_PILOT_META,
+      {
+        pilot_on: true,
+        pilot_running: true,
+        pilot_paused: true,
+        pilot_phase: 'paused',
+        pilot_step: 2,
+        pilot_provider_connected: true,
+      },
+      CONNECTED_PROVIDER,
+    );
+    expect(paused.running).toBe(true);
+    expect(paused.paused).toBe(true);
+    expect(paused.phase).toBe('paused');
+
+    const resumed = applyPilotStatus(paused, {
+      on: true,
+      running: true,
+      paused: false,
+      phase: 'executing',
+      step: 2,
+      provider: CONNECTED_PROVIDER,
+    });
+    expect(resumed.running).toBe(true);
+    expect(resumed.paused).toBe(false);
+    expect(resumed.phase).toBe('executing');
+
+    const stopped = applyPilotStatus(paused, {
+      on: true,
+      running: false,
+      paused: false,
+      phase: 'cancelled',
+      step: 2,
+      provider: CONNECTED_PROVIDER,
+    });
+    expect(stopped.running).toBe(false);
+    expect(stopped.paused).toBe(false);
   });
 });

@@ -57,6 +57,7 @@ def mood(status: str) -> str:
         return "done"
     if status in (
         "stopped",
+        "paused",
         "error",
         "cancelled",
         "cancelling",

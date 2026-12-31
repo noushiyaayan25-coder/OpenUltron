@@ -313,6 +313,7 @@ export function UltronPage() {
   providerDiagRef.current = providerDiag;
   const [checkingProvider, setCheckingProvider] = useState(false);
   const [stoppingPilot, setStoppingPilot] = useState(false);
+  const [pausingPilot, setPausingPilot] = useState(false);
   // On a phone, Pilot works in other apps (lib/pilot.ts). It asks for support at every switch-on.
   const [flying, setFlying] = useState(false);
   const flyingRef = useRef(flying);
@@ -357,6 +358,26 @@ export function UltronPage() {
   useEffect(() => {
     if (!onPhone()) void checkPilot(false);
   }, [checkPilot]);
+  const togglePausePilot = () => {
+    if (pausingPilot || !pilotMeta.running) return;
+    setPausingPilot(true);
+    const endpoint = pilotMeta.paused ? 'resume' : 'pause';
+    fetch(`${hub()}/v1/ultron/pilot/${endpoint}`, { method: 'POST', headers: authHeaders() })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (!d) return;
+        const paused = !!d.paused;
+        setPilot(d.on ? d.status || (paused ? 'paused' : 'executing') : '');
+        setPilotMeta((m) => ({
+          ...m,
+          paused,
+          running: typeof d.running === 'boolean' ? d.running : m.running,
+          phase: d.phase || (paused ? 'paused' : 'executing'),
+        }));
+      })
+      .catch(() => undefined)
+      .finally(() => setPausingPilot(false));
+  };
   const stopPilot = () => {
     if (stoppingPilot) return;
     setStoppingPilot(true);
@@ -365,7 +386,7 @@ export function UltronPage() {
       .then((d) => {
         if (!d) return;
         setPilot(d.on ? d.status || 'stopped' : '');
-        setPilotMeta((m) => ({ ...m, phase: d.phase || 'cancelled', running: false }));
+        setPilotMeta((m) => ({ ...m, phase: d.phase || 'cancelled', running: false, paused: false }));
       })
       .catch(() => undefined)
       .finally(() => setStoppingPilot(false));
@@ -1957,6 +1978,17 @@ export function UltronPage() {
             )}
             {!onPhone() && pilotMeta.running && (
               <button
+                className="jv-vis-pill jv-pilot-pause"
+                onClick={togglePausePilot}
+                disabled={pausingPilot}
+                aria-pressed={pilotMeta.paused}
+                title={pilotMeta.paused ? 'Resume the paused Pilot task' : 'Pause the current Pilot task'}
+              >
+                {pausingPilot ? '…' : pilotMeta.paused ? 'Resume' : 'Pause'}
+              </button>
+            )}
+            {!onPhone() && pilotMeta.running && (
+              <button
                 className="jv-vis-pill jv-pilot-stop"
                 onClick={stopPilot}
                 disabled={stoppingPilot}
@@ -1971,9 +2003,11 @@ export function UltronPage() {
               <span>
                 {pilotDiag.error
                   ? pilotDiag.error
-                  : `Pilot ${pilotMeta.phase}${pilotMeta.step ? ` · step ${pilotMeta.step}` : ''}${pilotDiag.model ? ` · ${pilotDiag.model.split('/').pop()}` : ''}${pilotMeta.fallback ? ' (fallback)' : ''}`}
+                  : `Pilot ${pilotMeta.paused ? 'paused' : pilotMeta.phase}${pilotMeta.step ? ` · step ${pilotMeta.step}` : ''}${pilotDiag.model ? ` · ${pilotDiag.model.split('/').pop()}` : ''}${pilotMeta.fallback ? ' (fallback)' : ''}`}
               </span>
-              {pilotDiag.hint && <small>{pilotDiag.hint}</small>}
+              {(pilotDiag.hint || (!pilotDiag.error && pilotMeta.desktopNote)) && (
+                <small>{pilotDiag.hint || pilotMeta.desktopNote}</small>
+              )}
               <button type="button" className="jv-pilot-check" onClick={() => void checkPilot(true)} disabled={checkingProvider}>
                 {checkingProvider ? 'Checking…' : 'Check'}
               </button>
@@ -2692,6 +2726,8 @@ const CSS = `
 .jv-vis-pill{display:inline-flex;align-items:center;gap:8px;padding:9px 18px;border-radius:999px;border:1px solid var(--acc);
   background:rgba(0,0,0,.45);color:#fff;font:600 13px/1 inherit;letter-spacing:.08em;text-transform:uppercase;cursor:pointer}
 .jv-vis-pill:hover,.jv-vis-pill.jv-on{background:var(--acc);box-shadow:0 0 18px var(--acc)}
+.jv-pilot-pause{border-color:#60a5fa;color:#bfdbfe}
+.jv-pilot-pause:hover:not(:disabled),.jv-pilot-pause[aria-pressed="true"]{background:#3b82f6;color:#fff;box-shadow:0 0 14px rgba(59,130,246,.55)}
 .jv-pilot-stop{border-color:#ffb02e;color:#ffd08a}
 .jv-pilot-stop:hover{background:#ffb02e;color:#111;box-shadow:0 0 14px rgba(255,176,46,.6)}
 .jv-pilot-diag{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:6px 10px;max-width:min(540px,88vw);

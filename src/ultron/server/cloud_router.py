@@ -67,6 +67,11 @@ def _load_keys() -> dict[str, str]:
         "OPENROUTER_API_KEY",
         "MINIMAX_API_KEY",
         "ATLASCLOUD_API_KEY",
+        "ZAI_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "NVIDIA_API_KEY",
+        "ULTRON_API_KEY",
+        "OMNIROUTE_API_KEY",
     ):
         val = os.environ.get(name)
         if val:

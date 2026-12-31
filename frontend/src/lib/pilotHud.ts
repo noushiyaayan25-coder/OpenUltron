@@ -24,6 +24,7 @@ export interface PilotDesktopCaps {
 export interface PilotStatusPayload {
   on?: boolean;
   running?: boolean;
+  paused?: boolean;
   phase?: string;
   status?: string;
   step?: number;
@@ -41,6 +42,7 @@ export interface PilotEventsPayload {
   pilot_status?: string;
   pilot_phase?: string;
   pilot_running?: boolean;
+  pilot_paused?: boolean;
   pilot_step?: number;
   pilot_model?: string;
   pilot_fallback?: boolean;
@@ -53,6 +55,7 @@ export interface PilotEventsPayload {
 export interface PilotHudMeta {
   phase: string;
   running: boolean;
+  paused: boolean;
   step: number;
   model: string;
   fallback: boolean;
@@ -60,11 +63,13 @@ export interface PilotHudMeta {
   errorKind: string;
   errorHint: string;
   providerConnected: boolean | null;
+  desktopNote: string;
 }
 
 export const INITIAL_PILOT_META: PilotHudMeta = {
   phase: 'idle',
   running: false,
+  paused: false,
   step: 0,
   model: '',
   fallback: false,
@@ -72,6 +77,7 @@ export const INITIAL_PILOT_META: PilotHudMeta = {
   errorKind: '',
   errorHint: '',
   providerConnected: null,
+  desktopNote: '',
 };
 
 /** Apply a response from GET /v1/ultron/pilot/status or stats.pilot + stats.provider. */
@@ -85,6 +91,12 @@ export function applyPilotStatus(
   const providerFailed = provider ? !provider.connected : providerConnected === false;
   const desktopUnsupported =
     d.desktop && d.desktop.supported === false ? d.desktop : undefined;
+  const desktopNote =
+    d.desktop && d.desktop.supported === true && d.desktop.partial === true && d.desktop.summary
+      ? d.desktop.summary
+      : d.desktop && d.desktop.supported === true
+        ? ''
+        : prev.desktopNote;
 
   const error =
     d.last_error ||
@@ -104,9 +116,13 @@ export function applyPilotStatus(
     (desktopUnsupported?.hint ? desktopUnsupported.hint : '') ||
     (providerFailed && !d.last_error_hint ? prev.errorHint : '');
 
+  const running = !!d.running;
+  const paused = running && (typeof d.paused === 'boolean' ? d.paused : d.phase === 'paused');
+
   return {
     phase: d.phase || (d.on ? 'ready' : 'idle'),
-    running: !!d.running,
+    running,
+    paused,
     step: d.step || 0,
     model: d.active_model || provider?.configured_model || prev.model,
     fallback: !!d.fallback_used,
@@ -114,6 +130,7 @@ export function applyPilotStatus(
     errorKind,
     errorHint,
     providerConnected,
+    desktopNote,
   };
 }
 
@@ -137,10 +154,14 @@ export function applyPilotEvents(
   const fallbackErr = provider && !provider.connected ? provider.message : prev.error;
   const fallbackKind = provider && !provider.connected ? provider.state : prev.errorKind;
   const fallbackHint = provider && !provider.connected ? provider.hint : prev.errorHint;
+  const running = !!d.pilot_running;
+  const paused =
+    running && (typeof d.pilot_paused === 'boolean' ? d.pilot_paused : d.pilot_phase === 'paused');
 
   return {
     phase: d.pilot_phase || (d.pilot_on ? 'ready' : 'idle'),
-    running: !!d.pilot_running,
+    running,
+    paused,
     step: d.pilot_step || 0,
     model: d.pilot_model || provider?.configured_model || prev.model,
     fallback: !!d.pilot_fallback,
@@ -148,6 +169,7 @@ export function applyPilotEvents(
     errorKind: d.pilot_error_kind || (providerDisconnected ? fallbackKind : ''),
     errorHint: d.pilot_error_hint || (providerDisconnected ? fallbackHint : ''),
     providerConnected: connected,
+    desktopNote: prev.desktopNote,
   };
 }
 
