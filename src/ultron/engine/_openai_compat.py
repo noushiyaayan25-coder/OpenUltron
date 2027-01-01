@@ -76,6 +76,17 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
 
     # -- InferenceEngine interface ------------------------------------------
 
+    def _first_choice(self, chunk: Dict[str, Any]) -> Dict[str, Any]:
+        """The first choice of a streamed chunk, or ``{}`` if it has none.
+
+        Usage and keep-alive chunks carry ``"choices": []``. A gateway can also
+        report a failed provider inside the stream, which must not be skipped.
+        """
+        if error := chunk.get("error"):
+            message = error.get("message") if isinstance(error, dict) else None
+            raise RuntimeError(f"{self.engine_id} stream error: {message or error}")
+        return (chunk.get("choices") or [{}])[0]
+
     def _resolve_model_id(self, model: str) -> str:
         return resolve_model_id_for_engine(model, self.engine_id)
 
@@ -220,7 +231,7 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
                         chunk = json.loads(data_str)
                     except json.JSONDecodeError:
                         continue
-                    delta = chunk.get("choices", [{}])[0].get("delta", {})
+                    delta = self._first_choice(chunk).get("delta") or {}
                     content = delta.get("content")
                     if content:
                         yield content
@@ -277,8 +288,8 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
                         chunk = json.loads(data_str)
                     except json.JSONDecodeError:
                         continue
-                    choice = chunk.get("choices", [{}])[0]
-                    delta = choice.get("delta", {})
+                    choice = self._first_choice(chunk)
+                    delta = choice.get("delta") or {}
                     finish = choice.get("finish_reason")
                     content = delta.get("content")
                     tool_calls = delta.get("tool_calls")
