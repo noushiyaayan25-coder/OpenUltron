@@ -84,14 +84,23 @@ def look(
     b64 = jpeg_b64(image)
     text = prompt or PROMPT.format(q=question.strip()[:400] or "What do you see?")
     keys = _load_keys()
-    for base, key_name, model in sorted(CLOUD, key=lambda c: prefer not in c[2]):
+    # Set by `ultron serve --engine omniroute`: pictures take the combo too.
+    combo = os.environ.get("ULTRON_VISION_COMBO", "")
+    clouds = sorted(CLOUD, key=lambda c: prefer not in c[2])
+    if combo:
+        host = os.environ.get("OMNIROUTE_HOST") or os.environ.get("OMNIROUTE_URL")
+        base = (host or "http://127.0.0.1:20128").rstrip("/").removesuffix("/v1")
+        clouds = [(f"{base}/v1", "OMNIROUTE_API_KEY", combo)]
+        local = local and os.environ.get("OMNIROUTE_LOCAL_FALLBACK") != ""
+    for base, key_name, model in clouds:
         key = keys.get(key_name) or os.environ.get(key_name)
-        if not key or time.time() - _DOWN.get(model, 0) < DOWN_FOR:
+        # OmniRoute may need no key, and does its own skipping of failed providers
+        if not combo and (not key or time.time() - _DOWN.get(model, 0) < DOWN_FOR):
             continue
         try:
             r = httpx.post(
                 f"{base}/chat/completions",
-                headers={"Authorization": f"Bearer {key}"},
+                headers={"Authorization": f"Bearer {key}"} if key else {},
                 json={
                     "model": model,
                     "max_tokens": 400,
@@ -111,7 +120,8 @@ def look(
                         }
                     ],
                 },
-                timeout=15,  # a slow provider hands over to the next quickly
+                # a slow provider hands over quickly; the combo needs time to do that
+                timeout=45 if combo else 15,
             )
             r.raise_for_status()
             out = (r.json()["choices"][0]["message"].get("content") or "").strip()

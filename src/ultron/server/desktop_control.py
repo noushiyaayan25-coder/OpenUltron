@@ -347,20 +347,22 @@ def aim(el: Any) -> None:
 
 
 def _glide(x: int, y: int) -> None:
-    """Fly the pointer and Pilot's cursor to (x, y) on a short arc: 250-450 ms."""
-    from ultron.cursor_render import flight
+    """Fly the pointer and Pilot's cursor to (x, y) on a swooping curve."""
+    from ultron.cursor_render import flight, flight_ms
 
     pt = (ctypes.c_long * 2)()
     _user32.GetCursorPos(pt)
     p0 = (pt[0], pt[1])
-    ms = 250 + min(200, math.dist(p0, (x, y)) / 5)
+    sec = flight_ms(math.dist(p0, (x, y))) / 1000
     CURSOR["state"] = "flying"
-    steps = 30
-    for i in range(1, steps + 1):
-        px, py = flight(p0, (x, y), i / steps)
+    start = time.monotonic()
+    t = 0.0
+    while t < 1 and not HALT():
+        t = min(1.0, (time.monotonic() - start) / sec)
+        px, py = flight(p0, (x, y), t)
         CURSOR.update(x=px, y=py)
-        _user32.SetCursorPos(int(px), int(py))
-        time.sleep(ms / 1000 / steps)
+        _user32.SetCursorPos(round(px), round(py))
+        time.sleep(1 / 120)
 
 
 def click_at(x: int, y: int, *, double: bool = False, right: bool = False) -> None:

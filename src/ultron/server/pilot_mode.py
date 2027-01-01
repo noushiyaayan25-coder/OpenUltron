@@ -1067,10 +1067,9 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
             target=None,
             linger=0.0,
         )
-        if sys.platform == "win32":
-            from ultron import pilot_cursor
+        from ultron import pilot_cursor
 
-            pilot_cursor.start()
+        pilot_cursor.start()
     done_lines: list[str] = []
     failed_keys: set[str] = set()
     opened = ""  # an app Pilot just opened: read that window, not whatever is in front

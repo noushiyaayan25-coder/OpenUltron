@@ -500,7 +500,7 @@ def _uses_direct_cloud_router(engine: Any, model: str) -> bool:
     if not is_cloud_model(model):
         return False
     engine_key = _engine_key_for_model(engine, model)
-    if engine_key == "litellm":
+    if engine_key in ("litellm", "omniroute"):
         return False
     if engine_key == "nim":
         # Bare org/model IDs belong to the configured NIM backend. Explicit
@@ -1292,6 +1292,10 @@ async def reload_cloud_engine(request: Request):
     key so that cloud models become available without a full app restart.
     """
     import os
+
+    state = getattr(getattr(request, "app", None), "state", None)
+    if getattr(state, "engine_name", "") == "omniroute":
+        return {"status": "no_cloud", "message": "OmniRoute handles cloud providers"}
 
     submitted_keys: dict[str, str] | None = None
     try:

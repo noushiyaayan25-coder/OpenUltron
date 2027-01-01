@@ -389,6 +389,8 @@ def serve(
         engine=engine,
         all_models=all_models,
     )
+    if omniroute_only and model_name:
+        os.environ.setdefault("ULTRON_VISION_COMBO", model_name)
     if configured_model and model_name and model_name != configured_model:
         console.print(
             "[yellow]Configured model "

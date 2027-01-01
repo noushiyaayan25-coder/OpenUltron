@@ -15,6 +15,7 @@ Safety invariants mirror Windows (OWASP LLM06):
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import shutil
@@ -763,20 +764,23 @@ def move_to(x: int, y: int) -> None:
             sx, sy = cursor_pos()
         except DesktopBackendError:
             sx, sy = x, y
-        steps = 8
+        from ultron.cursor_render import flight, flight_ms
+
+        sec = flight_ms(math.dist((sx, sy), (x, y))) / 1000
+        steps = round(sec * 75)
         CURSOR["state"] = "flying"
+        start = time.monotonic()
         for i in range(1, steps + 1):
             if HALT():
                 return
-            t = i / steps
-            px = round(sx + (x - sx) * t)
-            py = round(sy + (y - sy) * t)
+            # xdotool reads a leading "-" as an option: stay on screen mid-curve
+            px, py = (max(0, round(v)) for v in flight((sx, sy), (x, y), i / steps))
             _check_ok(
                 _run_cmd(["xdotool", "mousemove", str(px), str(py)], timeout=2.0),
                 "mouse move",
             )
             CURSOR.update(x=float(px), y=float(py))
-            _SLEEP(0.015)
+            _SLEEP(max(0.0, start + sec * i / steps - time.monotonic()))
         return
     _check_ok(
         _run_cmd(["xdotool", "mousemove", str(int(x)), str(int(y))], timeout=2.0),
@@ -869,7 +873,7 @@ def press(combo: str) -> None:
     )
 
 
-def type_text(text: str, *, newline: str = "enter", delay_ms: int = 12) -> None:
+def type_text(text: str, *, newline: str = "enter", delay_ms: int = 6) -> None:
     """Type text safely via xdotool, stopping promptly if HALT() turns true."""
     _ensure_x11_ready()
     lines = str(text).split("\n")
@@ -967,6 +971,8 @@ def capture_window(
         box = (x0, y0, x1, y1)
 
     CURSOR["hidden"] = True
+    if GLIDE:
+        _SLEEP(0.07)  # let the floating cursor leave the screen first
     try:
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "capture.png")
