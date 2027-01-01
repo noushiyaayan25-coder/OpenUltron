@@ -201,7 +201,9 @@ def _load_cloud_env() -> None:
         # quoted values lose their quotes, as in cloud_router._load_keys()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
-        if sep and value and not key.startswith("#"):
+        # An empty OMNIROUTE_LOCAL_FALLBACK means "no local model", so keep it.
+        keep = value or key.strip() == "OMNIROUTE_LOCAL_FALLBACK"
+        if sep and keep and not key.startswith("#"):
             os.environ.setdefault(key.strip(), value)
 
 
@@ -296,6 +298,9 @@ def serve(
         sys.exit(1)
 
     engine_name, engine = resolved
+    # With OmniRoute chosen, it is the only backend: otherwise NVIDIA NIM and
+    # other discovered engines put models in the picker that bypass the combo.
+    omniroute_only = engine_name == "omniroute"
 
     # Apply security guardrails
     from ultron.security import setup_security
@@ -314,7 +319,7 @@ def serve(
         or os.environ.get("GOOGLE_API_KEY")
         or os.environ.get("OPENROUTER_API_KEY")
     )
-    if _has_cloud and engine_name != "cloud":
+    if _has_cloud and engine_name != "cloud" and not omniroute_only:
         try:
             from ultron.engine.cloud import CloudEngine
 
@@ -351,7 +356,9 @@ def serve(
         logger.debug("Engine instrumentation failed: %s", exc)
 
     # Discover models
-    all_engines = discover_engines(config)
+    all_engines = (
+        [(engine_name, engine)] if omniroute_only else discover_engines(config)
+    )
     all_models = discover_models(all_engines)
     for ek, model_ids in all_models.items():
         merge_discovered_models(ek, model_ids)

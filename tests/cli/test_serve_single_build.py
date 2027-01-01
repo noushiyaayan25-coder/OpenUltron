@@ -102,6 +102,8 @@ def _run_serve(
     set_system_spy,
     security_primitives=None,
     channel_backend=None,
+    engine_key="mock",
+    discover_spy=None,
 ):
     """Invoke ``ultron serve`` with all heavy/blocking pieces stubbed out.
 
@@ -148,8 +150,10 @@ def _run_serve(
     )
 
     monkeypatch.setattr(serve_mod, "load_config", lambda *a, **k: config)
-    monkeypatch.setattr(serve_mod, "get_engine", lambda *a, **k: ("mock", engine))
-    monkeypatch.setattr(serve_mod, "discover_engines", lambda *a, **k: {})
+    monkeypatch.setattr(serve_mod, "get_engine", lambda *a, **k: (engine_key, engine))
+    monkeypatch.setattr(
+        serve_mod, "discover_engines", discover_spy or (lambda *a, **k: {})
+    )
     monkeypatch.setattr(serve_mod, "discover_models", lambda *a, **k: {})
     if channel_backend is not None:
         monkeypatch.setattr(
@@ -305,3 +309,22 @@ def test_channel_system_receives_remote_security_primitives(tmp_path, monkeypatc
     assert system.capability_policy is policy
     assert system.rate_limiter is limiter
     assert system.audit_logger is audit
+
+
+def test_omniroute_is_the_only_backend(tmp_path, monkeypatch):
+    """Choosing OmniRoute must not add NIM or cloud engines beside the combo."""
+    discover = MagicMock(return_value=[])
+    monkeypatch.setenv("OPENROUTER_API_KEY", "unused")
+
+    result = _run_serve(
+        tmp_path,
+        monkeypatch,
+        build_spy=MagicMock(),
+        set_system_spy=MagicMock(),
+        engine_key="omniroute",
+        discover_spy=discover,
+    )
+
+    assert result.exit_code == 0, result.output
+    discover.assert_not_called()
+    assert "Cloud:" not in result.output
