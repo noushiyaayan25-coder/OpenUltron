@@ -570,7 +570,29 @@ def window_geometry(wid: int) -> tuple[int, int, int, int] | None:
     proc = _run_cmd(["xdotool", "getwindowgeometry", "--shell", str(wid)], timeout=3.0)
     if proc.returncode != 0:
         return None
-    return _parse_geometry(proc.stdout)
+    geom = _parse_geometry(proc.stdout)
+    origin = _true_origin(wid)
+    return (*origin, geom[2], geom[3]) if geom and origin else geom
+
+
+def _true_origin(wid: int) -> tuple[int, int] | None:
+    """The window's real screen position, asked of the X server itself.
+
+    xdotool counts the window manager's frame twice (title bar and border), which
+    cropped screenshots and put clicks below their target.
+    """
+    try:
+        from Xlib import display
+
+        conn = display.Display(_ENV.get("DISPLAY") if _ENV else None)
+        try:
+            window = conn.create_resource_object("window", wid)
+            at = conn.screen().root.translate_coords(window, 0, 0)
+            return at.x, at.y
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 - no python-xlib or display: keep xdotool's
+        return None
 
 
 def _window_info(wid: int) -> WindowInfo | None:
@@ -775,6 +797,31 @@ def aim(el: Any) -> None:
         )
 
 
+def NUDGED() -> None:
+    """Pilot sets this: the user took the mouse while it was gliding."""
+
+
+def _pointer() -> tuple[int, int] | None:
+    try:
+        return cursor_pos()
+    except DesktopBackendError:
+        return None
+
+
+def _user_moved(sent: tuple[int, int]) -> bool:
+    """Is the pointer somewhere we didn't put it?
+
+    A screen edge can also hold it short of where it was sent, so send it there
+    again: only a pointer that *can* be there was moved by somebody else.
+    """
+    now = _pointer()
+    if not now or math.dist(now, sent) <= 12:
+        return False
+    _run_cmd(["xdotool", "mousemove", str(sent[0]), str(sent[1])], timeout=2.0)
+    back = _pointer()
+    return bool(back) and math.dist(back, sent) <= 12
+
+
 def move_to(x: int, y: int) -> None:
     """Move the real X11 pointer to (x, y), gliding gently when GLIDE is enabled."""
     _ensure_x11_ready()
@@ -791,8 +838,12 @@ def move_to(x: int, y: int) -> None:
         steps = round(sec * 75)
         CURSOR["state"] = "flying"
         start = time.monotonic()
+        sent = None  # where our last step put the pointer
         for i in range(1, steps + 1):
             if HALT():
+                return
+            if sent and _user_moved(sent):
+                NUDGED()
                 return
             # xdotool reads a leading "-" as an option: stay on screen mid-curve
             px, py = (max(0, round(v)) for v in flight((sx, sy), (x, y), i / steps))
@@ -801,6 +852,7 @@ def move_to(x: int, y: int) -> None:
                 "mouse move",
             )
             CURSOR.update(x=float(px), y=float(py))
+            sent = (px, py)
             _SLEEP(max(0.0, start + sec * i / steps - time.monotonic()))
         return
     _check_ok(
@@ -1058,7 +1110,7 @@ def ocr_png_bytes(png_bytes: bytes) -> list[list[list[Any]]] | None:
         with open(path, "wb") as fh:
             fh.write(png_bytes)
         proc = _run_cmd(
-            ["tesseract", path, "stdout", "--psm", "6", "tsv"], timeout=20.0
+            ["tesseract", path, "stdout", "--psm", "11", "tsv"], timeout=20.0
         )
     if proc.returncode != 0:
         return None
@@ -1369,7 +1421,7 @@ def _find_element(win: WindowInfo, name: str) -> _El | None:
 
 
 def _ocr_elements(
-    lines: list[list[list[Any]]], left: int, top: int, *, limit: int = 40
+    lines: list[list[list[Any]]], left: int, top: int, *, limit: int = 60
 ) -> list[_El]:
     """Convert OCR bounding boxes into clickable fallback elements."""
     out: list[_El] = []
@@ -1444,7 +1496,7 @@ def observe_window(app: str = "", *, include_ocr: bool = False) -> dict[str, Any
     if include_ocr or not elements:
         ocr_lines, lx, ly, ocr_note = _read_window_ocr(win)
         if ocr_lines:
-            ocr_text = [" ".join(w[0] for w in row)[:100] for row in ocr_lines[:20]]
+            ocr_text = [" ".join(w[0] for w in row)[:100] for row in ocr_lines[:60]]
             page["ocr_text"] = ocr_text
             if not elements:
                 ocr_els = _ocr_elements(ocr_lines, lx, ly)

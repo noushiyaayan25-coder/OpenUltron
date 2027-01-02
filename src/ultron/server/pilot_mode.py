@@ -1117,6 +1117,11 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
 
     # Stop and Pause both cut off real input that is already under way.
     desktop_control.HALT = lambda: bool(stop.why) or interrupted()
+
+    def nudged() -> None:
+        stop.why = stop.why or "You moved the mouse, so I stopped."
+
+    desktop_control.NUDGED = nudged
     desktop_control.GLIDE = True  # the pointer flies to each target, so you see it move
     if hasattr(desktop_control, "CURSOR"):  # the floating cursor starts at the pointer
         x, y = _cursor_pos() or (0, 0)
@@ -1199,6 +1204,7 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
 
         ctx = _context_summary(conv)
         rnd = 0
+        before_steps = None  # the screen the last clicks and keys were planned on
         while rnd < ROUNDS:
             if stop.why or not _wait_if_paused(stop):
                 yield finish(stop.why, "stopped", phase="cancelled")
@@ -1218,12 +1224,21 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
             # Act in the window just read, even if another one jumps in front meanwhile.
             m = _WINDOW.search(screen)
             app = json.loads(f'"{m[1]}"') if m else ""
+            unchanged = ""
+            if before_steps and before_steps[0] == screen:
+                if len(done_lines) > before_steps[1]:  # a click may have missed
+                    unchanged = (
+                        "\nThe screen text has not changed since those steps. "
+                        "Check they worked before going on."
+                    )
+            before_steps = (screen, len(done_lines))
             msgs = [
                 {"role": "system", "content": _prompt_for_platform()},
                 {
                     "role": "user",
                     "content": f"Request: {said}\n{ctx}\nDone so far:\n"
                     + ("\n".join(done_lines[-12:]) or "(nothing yet)")
+                    + unchanged
                     + f"\n\nScreen now:\n{screen}",
                 },
             ]

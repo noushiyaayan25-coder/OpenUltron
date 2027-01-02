@@ -288,3 +288,98 @@ def test_comet_tail_stays_inside_the_overlay(monkeypatch):
     trail = [(100.0, 500.0), (850.0, 500.0)]
     pilot_cursor._frame(trail, 1.0, *pilot_cursor.BOX)
     assert len(got["trail"]) == 1
+
+
+def _glide(monkeypatch, positions):
+    moves, nudges = [], []
+    monkeypatch.setattr(dcl, "_ensure_x11_ready", lambda: {})
+    monkeypatch.setattr(dcl, "GLIDE", True)
+    monkeypatch.setattr(dcl, "_SLEEP", lambda s: None)
+    monkeypatch.setattr(dcl, "NUDGED", lambda: nudges.append(1))
+    monkeypatch.setattr(dcl, "_pointer", lambda: positions(moves))
+    monkeypatch.setattr(dcl, "cursor_pos", lambda: (0, 0))
+    monkeypatch.setattr(
+        dcl,
+        "_run_cmd",
+        lambda c, timeout=0: moves.append(c) or subprocess.CompletedProcess(c, 0),
+    )
+    dcl.move_to(900, 600)
+    return moves, nudges
+
+
+def _sent(moves):
+    return int(moves[-1][-2]), int(moves[-1][-1])
+
+
+def test_taking_the_mouse_mid_glide_stops_it(monkeypatch):
+    reads = []
+
+    def positions(moves):  # one read finds the pointer somewhere we didn't send it
+        reads.append(1)
+        return (500, 500) if len(reads) == 3 else _sent(moves)
+
+    moves, nudges = _glide(monkeypatch, positions)
+    assert nudges == [1] and len(moves) < 6
+
+
+def test_a_screen_edge_holding_the_pointer_is_not_a_nudge(monkeypatch):
+    moves, nudges = _glide(monkeypatch, lambda m: (min(_sent(m)[0], 50), _sent(m)[1]))
+    assert nudges == [] and moves[-1][-2:] == ["900", "600"]
+
+
+def test_an_unreadable_pointer_does_not_stop_a_glide(monkeypatch):
+    moves, nudges = _glide(monkeypatch, lambda m: None)
+    assert nudges == [] and moves[-1][-2:] == ["900", "600"]
+
+
+def test_the_model_is_told_when_steps_change_nothing(monkeypatch):
+    _, run_tool, _ = _pilot(monkeypatch, [])
+    prompts, plans = [], iter(["press tab\n", 'done "Ok."'])
+
+    def stream(msgs, stop=None):
+        prompts.append(msgs[-1]["content"])
+        return iter([next(plans)])
+
+    monkeypatch.setattr(p, "_stream", stream)
+    list(p.run("c", "go", run_tool))
+    assert "not changed" not in prompts[0] and "not changed" in prompts[1]
+
+
+def test_check_names_wayland_and_missing_tools():
+    from ultron import pilot_check
+
+    got = pilot_check.check({"XDG_SESSION_TYPE": "wayland"}, which=lambda t: None)
+    text = " ".join(t for ok, t in got if not ok)
+    assert "Wayland" in text and "xdotool" in text and "tesseract" in text
+
+
+@pytest.mark.skipif(
+    not __import__("shutil").which("tesseract"), reason="needs tesseract"
+)
+def test_boxed_button_labels_are_read_by_real_tesseract():
+    """REAL tesseract on a drawn image; no screen or input."""
+    import io
+
+    from PIL import Image, ImageDraw, ImageFont
+
+    im = Image.new("RGB", (900, 200), (245, 245, 245))
+    draw = ImageDraw.Draw(im)
+    font = ImageFont.load_default(size=16)
+    names = ["Open", "Save", "Cancel", "Settings"]
+    for i, name in enumerate(names):
+        x = 40 + i * 220
+        draw.rounded_rectangle([x - 10, 40, x + 140, 70], 5, outline=(20, 20, 20))
+        draw.text((x, 46), name, font=font, fill=(20, 20, 20))
+    buf = io.BytesIO()
+    im.save(buf, "PNG")
+    read = " ".join(w[0] for row in dcl.ocr_png_bytes(buf.getvalue()) for w in row)
+    # psm 6 read none of these; box edges can still cost a letter now and then
+    assert sum(n.lower() in read.lower() for n in names) >= 3, read
+
+
+def test_check_counts_what_was_read(monkeypatch):
+    from ultron import pilot_check
+
+    page = {"window": "App", "elements": [], "ocr_text": ["Save"]}
+    monkeypatch.setattr(dcl, "observe_window", lambda *a, **k: {"page": page})
+    assert pilot_check._screen_read() == (True, "Read 1 items from the window “App”")

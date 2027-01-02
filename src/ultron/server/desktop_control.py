@@ -1355,9 +1355,13 @@ if sys.platform.startswith("linux"):
     focus = _linux.focus
     shown_name = _linux.shown_name
 
+    def NUDGED() -> None:
+        """Pilot sets this to stop when the user takes the mouse mid-glide."""
+
     def _sync_linux() -> None:
         _linux.GLIDE = GLIDE
         _linux.HALT = HALT
+        _linux.NUDGED = NUDGED
 
     def aim(el: Any) -> None:
         _sync_linux()

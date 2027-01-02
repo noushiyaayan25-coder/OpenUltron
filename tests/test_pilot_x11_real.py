@@ -103,3 +103,42 @@ def test_approval_is_refused_after_the_window_closes(term):
     subprocess.run(["xdotool", "windowkill", str(wid)], check=False)
     time.sleep(0.5)
     assert dcl.execute(got["action"], got["args"]) == dcl._CHANGED
+
+
+def test_moving_the_real_mouse_mid_glide_is_noticed(term, monkeypatch):
+    nudged = []
+    dcl.move_to(20, 20)
+    dcl.GLIDE = True
+    monkeypatch.setattr(dcl, "NUDGED", lambda: nudged.append(1))
+    other = threading.Timer(
+        0.08, lambda: subprocess.run(["xdotool", "mousemove", "100", "750"])
+    )
+    other.start()
+    dcl.move_to(1200, 100)
+    other.join()
+    assert nudged and dcl.cursor_pos() != (1200, 100)
+
+
+@pytest.mark.parametrize("target", [(1279, 0), (0, 799), (1279, 799), (640, 400)])
+def test_undisturbed_glides_never_look_like_a_nudge(term, monkeypatch, target):
+    nudged = []
+    dcl.GLIDE = True
+    monkeypatch.setattr(dcl, "NUDGED", lambda: nudged.append(1))
+    dcl.move_to(*target)
+    assert not nudged and dcl.cursor_pos() == target
+
+
+def test_screen_text_is_read_and_located_under_a_window_manager(term):
+    _, wid = term
+    dcl.type_text("clear; echo Settings")
+    dcl.press("enter")
+    time.sleep(0.8)
+    info = subprocess.run(
+        ["xwininfo", "-id", str(wid)], capture_output=True, text=True
+    ).stdout
+    real = tuple(
+        int(info.split(f"Absolute upper-left {axis}:")[1].split()[0]) for axis in "XY"
+    )
+    assert dcl.window_geometry(wid)[:2] == real
+    page = dcl.observe_window("pilot-test", include_ocr=True)["page"]
+    assert any("Settings" in line for line in page.get("ocr_text", [])), page
