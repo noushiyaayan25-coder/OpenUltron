@@ -22,7 +22,7 @@ class _Stop(p._Stop):  # the real pause/cancel logic, without watching the keybo
 @pytest.fixture(autouse=True)
 def _clean():
     yield
-    p._PILOT_DRAFTS.clear()
+    getattr(p, "_PILOT_DRAFTS", set()).clear()
     ultron_brain._DRAFTS.clear()
     p.set_on(False)
 
@@ -33,7 +33,7 @@ def _pilot(monkeypatch, replies, on_call=None, screen=None):
     fake_desktop_control(monkeypatch, fake)
     monkeypatch.setattr(p, "_Stop", _Stop)
     monkeypatch.setattr(p, "_stream", lambda msgs, stop=None: iter([next(it, "")]))
-    monkeypatch.setattr(p, "_front", lambda: None)
+    monkeypatch.setattr(p, "_front", lambda: None, raising=False)
 
     def run_tool(conv, name, args, said=""):
         if name == "desktop_elements":
@@ -124,7 +124,7 @@ def test_a_new_window_drops_queued_steps(monkeypatch):
     calls, run_tool, _ = _pilot(
         monkeypatch, ['click "A"\nclick "B"\n', 'done "Ok."'], on_call
     )
-    monkeypatch.setattr(p, "_front", lambda: front["w"])
+    monkeypatch.setattr(p, "_front", lambda: front["w"], raising=False)
     list(p.run("c", "go", run_tool))
     assert [a["name"] for _, a in calls] == ["A"]
 
