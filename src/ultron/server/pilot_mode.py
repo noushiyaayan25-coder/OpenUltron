@@ -126,9 +126,9 @@ Rules: never assume Windows apps or Windows-only shortcuts (do not call Edge or 
 Type numbers and text rather than clicking keys one by one. Only act on what is in the list or OCR text.
 Write every step you can do on this screen at once. After one that opens a new window or page, stop:
 you then get the new screen.
-Also stop after anything that may change the screen (a link, a menu, enter), and never plan
-past it. In a browser, ctrl+l then type the address. In a terminal, type one command with no
-line break, then press enter (the user is asked first).
+Also stop after anything that may change the screen (a link, a menu, enter),
+and never plan past it. In a browser, ctrl+l then type the address. In a terminal,
+type one command with no line break, then press enter (the user is asked first).
 Never repeat a step that already worked. If a step failed, try a different target or explain why.
 done is only accepted once you have seen the result on the screen: after acting, just stop,
 and you get the new screen to check.
