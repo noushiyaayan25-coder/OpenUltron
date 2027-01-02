@@ -179,7 +179,11 @@ def _frame(trail, k: float, bw: int, bh: int):  # noqa: ANN001, ANN202
         tip=(x - ox, y - oy),
         state=state,
         t=now,
-        trail=[(px - ox, py - oy) for px, py in list(trail)[:-1]],
+        trail=[
+            (px - ox, py - oy)
+            for px, py in list(trail)[:-1]
+            if abs(px - x) < (TIP[0] - 30) * k and abs(py - y) < (TIP[1] - 30) * k
+        ],
         target=target
         and tuple(v - o for v, o in zip(target, (ox, oy, ox, oy), strict=True)),
         lock=lock,

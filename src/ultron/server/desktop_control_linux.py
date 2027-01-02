@@ -301,6 +301,13 @@ _XDOTOOL_KEYS = {
     "end": "End",
     "insert": "Insert",
     "printscreen": "Print",
+    "-": "minus",
+    "minus": "minus",
+    "=": "equal",
+    "plus": "plus",
+    "/": "slash",
+    ".": "period",
+    ",": "comma",
 }
 _XDOTOOL_KEYS.update({f"f{i}": f"F{i}" for i in range(1, 13)})
 _SCROLL_BUTTON = {"up": "4", "down": "5", "left": "6", "right": "7"}
@@ -495,6 +502,20 @@ def _parse_combo(combo: str) -> list[str]:
 
 
 # -- windows -----------------------------------------------------------------------
+
+
+_TERMINAL = re.compile(
+    r"terminal|xterm|konsole|kitty|alacritty|tilix|terminator|urxvt|wezterm", re.I
+)
+
+
+def _is_terminal(win: Any) -> bool:
+    return bool(win is not None and _TERMINAL.search(getattr(win, "wm_class", "")))
+
+
+def _bind(win: Any) -> dict[str, Any]:
+    """Tie an approval to the window it was asked about."""
+    return {"window_id": win.handle, "window_title": win.title} if win else {}
 
 
 def _ours(title: str) -> bool:
@@ -884,6 +905,10 @@ def type_text(text: str, *, newline: str = "enter", delay_ms: int = 6) -> None:
         if chunk:
             if GLIDE:
                 CURSOR["state"] = "typing"
+        for i in range(0, len(chunk), 16):  # small pieces, so Stop can cut in
+            if HALT():
+                return
+            part = chunk[i : i + 16]
             _check_ok(
                 _run_cmd(
                     [
@@ -893,13 +918,13 @@ def type_text(text: str, *, newline: str = "enter", delay_ms: int = 6) -> None:
                         "--delay",
                         delay,
                         "--",
-                        chunk,
+                        part,
                     ],
-                    timeout=max(5.0, len(chunk) * 0.1),
+                    timeout=max(5.0, len(part) * 0.3),
                 ),
                 "typing",
             )
-            CURSOR["typed"] = (CURSOR.get("typed", "") + chunk)[-40:]
+            CURSOR["typed"] = (CURSOR.get("typed", "") + part)[-40:]
         if idx < len(lines) - 1:
             press(newline)
 
@@ -1509,6 +1534,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         if name == "desktop_keys":
             combo = str(args.get("keys", "")).strip().lower().replace(" ", "")
             if _risky_combo(combo):
+                win = _window(app)
                 return {
                     "confirm": (
                         f"I'm about to press {combo} in "
@@ -1516,10 +1542,19 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
                         "things. Say yes to press it, or cancel."
                     ),
                     "action": "keys",
-                    "args": {"keys": combo, "app": app},
+                    "args": {"keys": combo, "app": app, **_bind(win)},
                 }
             if combo in _SUBMIT_KEYS:
                 win = _window(app)
+                if _is_terminal(win):
+                    return {
+                        "confirm": (
+                            f"I'm about to press {combo} in {win.title}. That runs "
+                            "the command typed there. Say yes to run it, or cancel."
+                        ),
+                        "action": "keys",
+                        "args": {"keys": combo, "app": app, **_bind(win)},
+                    }
                 why = _enter_sends(win) if win is not None else ""
                 if why:
                     return {
@@ -1529,7 +1564,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
                             "Say yes to press it, or cancel."
                         ),
                         "action": "keys",
-                        "args": {"keys": combo, "app": app},
+                        "args": {"keys": combo, "app": app, **_bind(win)},
                     }
             return execute("keys", {"keys": combo, "app": app})
 
@@ -1568,7 +1603,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
                         "Say yes to click it, or cancel."
                     ),
                     "action": "click",
-                    "args": payload,
+                    "args": {**payload, **_bind(win)},
                 }
             aim(ctrl)
             return execute("click", {**payload, "at": [ctrl.x, ctrl.y]})
@@ -1595,7 +1630,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
                         "Say yes to click it, or cancel."
                     ),
                     "action": "click",
-                    "args": {**payload, "find": target, "seen": written},
+                    "args": {**payload, "find": target, "seen": written, **_bind(win)},
                 }
             return execute("click", {**payload, "at": [x, y]})
 
@@ -1645,6 +1680,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
                         "source_nth": args.get("source_nth"),
                         "target_nth": args.get("target_nth"),
                         "seen": seen,
+                        **_bind(win),
                     },
                 }
             return execute(
@@ -1706,6 +1742,11 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
                         "A password or secret label is on screen, so I won't type. "
                         "Please type it yourself."
                     )
+            if "\n" in text and _is_terminal(win):
+                return (
+                    "I won't run commands by typing a line break into a terminal. "
+                    "Type one line, then press enter."
+                )
             newline = "shift+enter" if "\n" in text and _enter_sends(win) else "enter"
             type_text(text, newline=newline)
             return f"Typed into {field or win.title}."
@@ -1719,7 +1760,14 @@ def execute(action: str, args: dict[str, Any]) -> str:
     """Run a prepared or already-validated desktop action on Linux X11."""
     try:
         _ensure_x11_ready()
-        win = _window(str(args.get("app", "") or ""))
+        if "window_id" in args:  # approved: only for the window that was shown
+            win = _window_info(int(args["window_id"]))
+            if win is None or win.title != args.get("window_title"):
+                return _CHANGED
+            if not focus(win.handle):
+                return f"X11 wouldn't let me focus {win.title}."
+        else:
+            win = _window(str(args.get("app", "") or ""))
         if action == "keys":
             if win is not None and not focus(win.handle):
                 return f"X11 wouldn't let me focus {win.title}."
@@ -1758,6 +1806,9 @@ def execute(action: str, args: dict[str, Any]) -> str:
                 label = str(args.get("name", ""))
             else:
                 ctrl = _find_element(win, str(args.get("name", "")))
+                approved = str(args.get("name", "")).strip().lower()
+                if "window_id" in args and ctrl and ctrl.name.lower() != approved:
+                    ctrl = None  # "Delete" must never become "Delete all"
                 if ctrl is None:
                     return f"“{args['name']}” is no longer there."
                 cx, cy, label = ctrl.x, ctrl.y, ctrl.name

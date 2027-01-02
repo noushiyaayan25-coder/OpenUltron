@@ -1976,7 +1976,9 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
             yield done
             return
 
-    quick = _instant(conv, last)
+    from ultron.server import pilot_mode
+
+    quick = pilot_mode.control(last) or _instant(conv, last)
     if quick is not None:
         yield quick
         return

@@ -73,6 +73,7 @@ _RUN = threading.Lock()  # one run at a time: two would fight over the mouse
 _ACTIVE_STOP: dict[str, Any] = {"stop": None}
 _STOP_LOCK = threading.Lock()
 _RECENT_TASKS: dict[str, list[dict[str, str]]] = {}
+_PILOT_DRAFTS: set[str] = set()  # conversations with a yes Pilot is waiting on
 
 PROMPT = """You are Ultron in Pilot mode: you operate the user's Windows PC for them.
 Each turn you get the user's request, the active window and its controls
@@ -125,6 +126,9 @@ Rules: never assume Windows apps or Windows-only shortcuts (do not call Edge or 
 Type numbers and text rather than clicking keys one by one. Only act on what is in the list or OCR text.
 Write every step you can do on this screen at once. After one that opens a new window or page, stop:
 you then get the new screen.
+Also stop after anything that may change the screen (a link, a menu, enter), and never plan
+past it. In a browser, ctrl+l then type the address. In a terminal, type one command with no
+line break, then press enter (the user is asked first).
 Never repeat a step that already worked. If a step failed, try a different target or explain why.
 done is only accepted once you have seen the result on the screen: after acting, just stop,
 and you get the new screen to check.
@@ -162,7 +166,11 @@ _FAIL_RESULT = re.compile(
     r"(?:Windows|X11) wouldn't|Wayland session|X11 session|No X11|"
     r"xdotool is required|Unsupported desktop|That window is gone|"
     r"There is no item|“[^”]+” is no longer there|X11\s.+?\bfailed|"
-    r"Unknown tool|Owner lock is on|The user switched the tool|Stopped:|Skipped:)",
+    r"Unknown tool|Owner lock is on|The user switched the tool|Stopped:|Skipped:|"
+    r"I looked but|I don't type|I won't|That's a password|A password|"
+    r"Required command|Command '|Could not |Unknown key|Empty key|"
+    r"The window changed|No X11|Say what|That didn't work|"
+    r"UNTRUSTED DATA from the window)",
     re.I,
 )
 _NO_CHANGE = "nothing on the page changed"
@@ -287,6 +295,7 @@ class _Stop:
         self.cursor: tuple[int, int] | None = None
         self._done = threading.Event()
         self._paused = threading.Event()
+        self.pauses = 0  # a pause makes any plan made before it stale
         if hasattr(ctypes, "windll"):
             threading.Thread(
                 target=self._watch, daemon=True, name="pilot-esc"
@@ -297,6 +306,7 @@ class _Stop:
             ).start()
 
     def pause(self) -> None:
+        self.pauses += 1
         self._paused.set()
 
     def resume(self) -> None:
@@ -373,7 +383,10 @@ class _Stop:
             and not self._paused.is_set()
             and (hasattr(ctypes, "windll") or _can_read_x11_cursor())
         ):
-            x, y = _cursor_pos()
+            pos = _cursor_pos()
+            if pos is None:
+                return False
+            x, y = pos
             if abs(x - self.cursor[0]) + abs(y - self.cursor[1]) > MOVED_PX:
                 self.why = "You moved the mouse, so I stopped."
         return bool(self.why)
@@ -383,7 +396,7 @@ class _Stop:
         self._done.set()
 
 
-def _cursor_pos() -> tuple[int, int]:
+def _cursor_pos() -> tuple[int, int] | None:
     if hasattr(ctypes, "windll"):
         pt = (ctypes.c_long * 2)()
         ctypes.windll.user32.GetCursorPos(pt)
@@ -397,7 +410,7 @@ def _cursor_pos() -> tuple[int, int]:
                 pos = fn()
                 return int(pos[0]), int(pos[1])
         except Exception:  # noqa: BLE001
-            return (0, 0)
+            return None  # unknown, never a fake corner that looks like a nudge
     return (0, 0)
 
 
@@ -411,6 +424,7 @@ def pause_run(reason: str = "paused") -> bool:
         stop.pause()
     STATE["paused"] = True
     _status(reason[:60] or "paused", phase="paused")
+    _cursor(state="idle", verb="", label="paused", typed="", target=None)
     return True
 
 
@@ -447,12 +461,40 @@ def _wait_if_paused(stop: Any) -> bool:
     return not bool(getattr(stop, "why", ""))
 
 
+def _drop_approvals() -> bool:
+    """Stop means stop: a later "yes" must not run what Pilot had prepared."""
+    from ultron.server import ultron_brain
+
+    dropped = False
+    while _PILOT_DRAFTS:
+        conv = _PILOT_DRAFTS.pop()
+        if (ultron_brain._DRAFTS.get(conv) or {}).get("kind") == "pc":
+            ultron_brain._DRAFTS.pop(conv, None)
+            dropped = True
+    return dropped
+
+
+def control(said: str) -> str | None:
+    """A spoken or typed Stop / Pause / Resume while Pilot is driving."""
+    if not _RUN.locked():
+        return None
+    word = re.sub(r"^please\s+|\s+please$", "", said.strip().lower().rstrip(".!"))
+    if re.fullmatch(r"(stop|cancel|halt|abort)( it| that| pilot)?", word):
+        return "Stopping." if stop_run("Stopped at your request.") else None
+    if re.fullmatch(r"(pause|wait|hold on)( it| that| pilot)?", word):
+        return "Paused. Say resume to carry on." if pause_run() else None
+    if re.fullmatch(r"(resume|continue|carry on|go on)( pilot)?", word):
+        return "Carrying on." if resume_run() else None
+    return None
+
+
 def stop_run(reason: str = "Cancelled by user.") -> bool:
     """Safely request cancellation of the currently active Pilot run, if any."""
+    dropped = _drop_approvals()
     with _STOP_LOCK:
         stop = _ACTIVE_STOP.get("stop")
     if stop is None:
-        return False
+        return dropped
     STATE["stop_requested"] = True
     STATE["paused"] = False
     if hasattr(stop, "cancel"):
@@ -593,6 +635,8 @@ def status(*, refresh: bool = False) -> dict[str, Any]:
 def set_on(on: bool) -> str:
     if not on and _RUN.locked():
         stop_run("Pilot mode was turned off, so I stopped.")
+    if not on:
+        _drop_approvals()
     STATE.update(
         on=on,
         at=time.time(),
@@ -996,7 +1040,8 @@ def _seen(text: str, screen: str) -> bool:
     """A "done" whose every number is on screen ("12 + 30 = 42") needs no model round
     to confirm. ponytail: numbers only; a done with none is checked by the model."""
     nums = [n.replace(",", "") for n in _NUMS.findall(text)]
-    return bool(nums) and all(n in screen.replace(",", "") for n in nums)
+    shown = {n.replace(",", "") for n in _NUMS.findall(screen)}
+    return bool(nums) and all(n in shown for n in nums)  # whole numbers: 1 isn't 12
 
 
 def _cursor(**kw: Any) -> None:
@@ -1015,6 +1060,19 @@ def _label(cmd: str, a: dict[str, Any]) -> str:
     if cmd == "wait":
         return f"{a['ms']} ms"
     return "" if cmd == "type" else a.get("text", "")
+
+
+def _front() -> tuple[int, str] | None:
+    """The window in front (Linux), to notice when an action changed the screen."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        from ultron.server import desktop_control
+
+        win = desktop_control.active_window()
+        return (win.handle, win.title) if win else None
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _is_failure_result(result: str) -> bool:
@@ -1052,10 +1110,16 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
         last_error_kind="",
         last_error_hint="",
     )
-    desktop_control.HALT = lambda: bool(stop.why)  # Esc also ends a long typing
+    epoch = [0]  # stop.pauses when the current plan was made
+
+    def interrupted() -> bool:
+        return getattr(stop, "pauses", 0) != epoch[0]
+
+    # Stop and Pause both cut off real input that is already under way.
+    desktop_control.HALT = lambda: bool(stop.why) or interrupted()
     desktop_control.GLIDE = True  # the pointer flies to each target, so you see it move
     if hasattr(desktop_control, "CURSOR"):  # the floating cursor starts at the pointer
-        x, y = _cursor_pos()
+        x, y = _cursor_pos() or (0, 0)
         _cursor(
             x=x,
             y=y,
@@ -1134,10 +1198,13 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
             opened = _opened_name(target) if ok else ""
 
         ctx = _context_summary(conv)
-        for rnd in range(1, ROUNDS + 1):
+        rnd = 0
+        while rnd < ROUNDS:
             if stop.why or not _wait_if_paused(stop):
                 yield finish(stop.why, "stopped", phase="cancelled")
                 return
+            epoch[0] = getattr(stop, "pauses", 0)
+            rnd += 1
             STATE["round"] = rnd
             _status("looking", phase="planning")
             _cursor(state="thinking", verb="", label="looking", typed="")
@@ -1145,6 +1212,9 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
             if stop.why or not _wait_if_paused(stop):
                 yield finish(stop.why, "stopped", phase="cancelled")
                 return
+            if interrupted():  # paused while reading: look again
+                rnd -= 1
+                continue
             # Act in the window just read, even if another one jumps in front meanwhile.
             m = _WINDOW.search(screen)
             app = json.loads(f'"{m[1]}"') if m else ""
@@ -1172,6 +1242,8 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
                 cmd, a = step
                 if stop.why or not _wait_if_paused(stop):  # Esc twice, pause, or cancel
                     break
+                if interrupted():  # the rest of this plan is stale
+                    break
                 if not acted:  # moving the mouse while the model thinks is fine
                     stop.mark()
                 elif stop.moved():  # but not between Ultron's own actions
@@ -1182,10 +1254,10 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
                 if cmd == "done":
                     # claimed right after acting: fine if the screen shows its numbers,
                     # else look again with the model before believing it
-                    if acted and not _seen(
-                        a["text"], _screen(conv, run_tool, stop=stop)
-                    ):
-                        break
+                    if acted:
+                        after = _screen(conv, run_tool, stop=stop)
+                        if after == screen or not _seen(a["text"], after):
+                            break
                     yield finish(a["text"], "done", phase="completed")
                     return
                 ok_cmd, skip_why = validate_command(
@@ -1210,14 +1282,18 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
                     typed="",
                     target=None,
                 )
+                before = _front()
                 result = _do(conv, cmd, a, said, stop, run_tool, app)
                 _cursor(state="idle")
+                if cmd in ("press", "scroll", "wait"):
+                    stop.moved()  # these don't move the pointer: a nudge still counts
                 stop.mark()
                 done_lines.append(f"{clean_line} -> {result[:160]}")
                 acted = True
                 if stop.why:
                     break
                 if result.startswith("Prepared but NOT done"):
+                    _PILOT_DRAFTS.add(conv)
                     linger = 8.0
                     draft = ultron_brain._DRAFTS.get(conv)
                     msg = (
@@ -1227,6 +1303,12 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
                     )
                     yield finish(msg, "waiting for your yes", phase="waiting_confirm")
                     return
+                if interrupted():
+                    done_lines[-1] = (
+                        f"{clean_line} -> interrupted by a pause; it may be partly "
+                        "done, so check the screen before repeating it"
+                    )
+                    break
                 if _is_failure_result(result):
                     STATE["failed_steps"].append(f"{clean_line}: {result[:100]}")
                     if cmd not in _REPEATABLE:
@@ -1239,9 +1321,26 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
                 if cmd in _CHANGES:
                     opened = _opened_name(a["text"])
                     break  # look at the new screen before going on
+                now = _front()
+                if (
+                    before
+                    and now
+                    and (
+                        now[0] != before[0]
+                        or (cmd in ("click", "point", "press") and now[1] != before[1])
+                    )
+                ):
+                    break  # a dialog or new page: the queued steps are stale
             if stop.why:
                 yield finish(stop.why, "stopped", phase="cancelled")
                 return
+            if interrupted():
+                if not _wait_if_paused(stop):
+                    yield finish(stop.why, "stopped", phase="cancelled")
+                    return
+                if not acted:
+                    rnd -= 1
+                continue
             if (
                 not acted
             ):  # the model wrote no valid command: say so, never a bare "Done."
@@ -1258,7 +1357,7 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
         yield finish(
             f"I reached the step limit ({ROUNDS} rounds) without confirming completion; tell me if there's more to do.",
             "stopped",
-            phase="completed",
+            phase="failed",
         )
     except Exception as exc:
         logger.warning("Pilot run failed: %s", exc)
